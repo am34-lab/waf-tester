@@ -103,6 +103,18 @@ aws cloudformation deploy \
 
 `--role-arn` は、CLI 利用者自身に EC2・ALB・WAF の作成権限があり、その利用者の権限で直接デプロイできる場合は不要です。
 
+### IAM ポリシーの例
+
+`iam/` に、この構成で使う IAM ポリシーの例を置いています。アカウント ID は `<ACCOUNT_ID>` に置き換えてあるので、自分のアカウント ID を入れて使ってください。リージョンは `ap-northeast-1` 前提です（別リージョンに展開する場合は ARN 内のリージョンも読み替えてください）。
+
+| ファイル | 用途 |
+|---------|------|
+| `iam/cli-user-policy.json` | CLI 利用者に付与する権限。スタック操作、テンプレート検証、`iam:PassRole`（CloudFormation ロールのみ）、AMI パラメータとキーペアの参照 |
+| `iam/cfn-role-policy.json` | CloudFormation サービスロールに付与する権限。EC2・ALB・WAF・CloudWatch Logs などリソースの作成・削除 |
+| `iam/cfn-role-trust-policy.json` | 同ロールの信頼ポリシー（`cloudformation.amazonaws.com` からの `sts:AssumeRole` を許可）|
+
+現在の `cloudformation.yaml` が作成するリソースに合わせた内容ですが、テンプレートを変更した場合は権限の過不足を見直してください。
+
 完了したら、接続に必要な情報を表示します。
 
 ```bash

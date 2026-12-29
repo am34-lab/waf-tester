@@ -662,6 +662,7 @@
           <button class="btn btn-sm" onclick="filterLog('passed')" style="background:rgba(239,68,68,0.15);color:var(--danger);">Passed</button>
           <button class="btn btn-sm" onclick="exportResults()" style="background:var(--border);color:var(--text);">Export CSV</button>
           <button class="btn btn-sm" onclick="showReport()" style="background:rgba(255,153,0,0.15);color:var(--aws-orange);">WAF Report</button>
+          <button class="btn btn-sm" onclick="downloadReport()" style="background:rgba(255,153,0,0.15);color:var(--aws-orange);">Download Report</button>
         </div>
       </div>
       <div class="log-scroll" id="logScroll">
@@ -1211,6 +1212,105 @@ function exportResults() {
   const a = document.createElement('a');
   a.href = url;
   a.download = `aws-waf-test-results-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function reportData() {
+  // Reuse the same grouping the on-screen report uses
+  const groups = {};
+  results.forEach(r => {
+    const rg = r.rule_group || RULE_GROUP_MAP[r.category] || 'Other';
+    if (!groups[rg]) groups[rg] = { blocked: 0, passed: 0, error: 0, total: 0 };
+    groups[rg].total++;
+    groups[rg][r.status]++;
+  });
+  const attacks = results.filter(r => !(r.category in LEGIT_CATEGORIES) && r.category !== 'AWS-RateLimit');
+  const legit = results.filter(r => r.category in LEGIT_CATEGORIES);
+  const judged = attacks.filter(r => r.status !== 'error').length;
+  const blocked = attacks.filter(r => r.status === 'blocked').length;
+  const legitJudged = legit.filter(r => r.status !== 'error').length;
+  const fp = legit.filter(r => r.status === 'blocked').length;
+  return { groups, attacks, legit, judged, blocked, fp,
+    blockRate: judged ? Math.round(blocked / judged * 100) : 0,
+    fpRate: legitJudged ? Math.round(fp / legitJudged * 100) : 0 };
+}
+
+function downloadReport() {
+  if (results.length === 0) { alert('No results to report.'); return; }
+  const d = reportData();
+  const esc = escapeHtml;
+  const target = esc(buildTargetUrl());
+  const when = new Date().toLocaleString();
+
+  const groupRows = Object.entries(d.groups).map(([name, s]) => {
+    const j = s.blocked + s.passed;
+    const legit = LEGIT_GROUPS.has(name);
+    let rate = j ? Math.round(s.blocked / j * 100) : 0;
+    let text = j ? rate + '%' : '-';
+    if (name === RULE_GROUP_MAP['AWS-RateLimit'] && j) text = s.blocked > 0 ? 'Triggered' : 'Not triggered';
+    return `<tr><td>${esc(name)}</td><td>${s.total}</td><td>${s.blocked}</td><td>${s.passed}</td><td>${s.error}</td><td>${text}</td></tr>`;
+  }).join('');
+
+  // Injection-point matrix, only when more than one point was tested
+  const rows = results.filter(r => r.injection_point && r.category !== 'AWS-RateLimit');
+  const points = Object.keys(POINT_NAMES).filter(p => rows.some(r => r.injection_point === p));
+  let matrix = '';
+  if (points.length > 1) {
+    const atk = rows.filter(r => !(r.category in LEGIT_CATEGORIES));
+    const lines = [['All attacks', atk, false],
+      ...[...new Set(atk.map(r => r.category))].map(c => [c, atk.filter(r => r.category === c), false]),
+      ['False positives', rows.filter(r => r.category in LEGIT_CATEGORIES), true]].filter(([, g]) => g.length);
+    const head = '<th>Category</th>' + points.map(p => `<th>${esc(POINT_NAMES[p])}</th>`).join('');
+    const body = lines.map(([name, g]) => `<tr><td>${esc(name)}</td>` + points.map(p => {
+      const jj = g.filter(r => r.injection_point === p && r.status !== 'error');
+      if (!jj.length) return '<td>-</td>';
+      return `<td>${Math.round(jj.filter(r => r.status === 'blocked').length / jj.length * 100)}%</td>`;
+    }).join('') + '</tr>').join('');
+    matrix = `<h2>Block Rate by Injection Point</h2><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  }
+
+  const passedAttacks = d.attacks.filter(r => r.status === 'passed');
+  const passedRows = passedAttacks.map(r =>
+    `<tr><td>${esc(r.category)}</td><td>${POINT_NAMES[r.injection_point] || '-'}</td><td>${esc(ENCODING_NAMES[r.encoding] || r.encoding)}</td><td><code>${esc((r.payload || '').slice(0, 300))}</code></td><td>${r.http_status || '-'}</td></tr>`).join('');
+  const fpRows = d.legit.filter(r => r.status === 'blocked').map(r =>
+    `<tr><td>${esc(r.category)}</td><td>${POINT_NAMES[r.injection_point] || '-'}</td><td><code>${esc((r.payload || '').slice(0, 300))}</code></td><td>${r.http_status || '-'}</td></tr>`).join('');
+
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>WAF Test Report</title><style>
+body{font-family:system-ui,sans-serif;margin:24px;color:#1a1a1a;background:#fff;}
+h1{font-size:20px;} h2{font-size:16px;margin-top:28px;border-bottom:2px solid #eee;padding-bottom:4px;}
+table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}
+th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top;}
+th{background:#f5f5f5;} code{font-family:ui-monospace,monospace;word-break:break-all;}
+.meta{color:#555;font-size:13px;} .cards{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;}
+.card{border:1px solid #ddd;border-radius:8px;padding:10px 16px;min-width:110px;}
+.card .v{font-size:22px;font-weight:700;} .card .l{font-size:11px;color:#666;text-transform:uppercase;}
+</style></head><body>
+<h1>WAF Detection Test Report</h1>
+<p class="meta">Target: <strong>${target}</strong><br>Generated: ${esc(when)}</p>
+<div class="cards">
+  <div class="card"><div class="v">${d.attacks.length}</div><div class="l">Attacks</div></div>
+  <div class="card"><div class="v">${d.blocked}</div><div class="l">Blocked</div></div>
+  <div class="card"><div class="v">${d.attacks.filter(r => r.status === 'passed').length}</div><div class="l">Passed</div></div>
+  <div class="card"><div class="v">${d.blockRate}%</div><div class="l">Block Rate</div></div>
+  <div class="card"><div class="v">${d.fpRate}%</div><div class="l">False Positive</div></div>
+</div>
+<p class="meta">Block Rate = Blocked / (Blocked + Passed). Errors and rate-limit requests are excluded.</p>
+<h2>By Rule Group / Category</h2>
+<table><thead><tr><th>Rule Group</th><th>Total</th><th>Blocked</th><th>Passed</th><th>Error</th><th>Block Rate</th></tr></thead><tbody>${groupRows}</tbody></table>
+${matrix}
+<h2>Passed Attacks (${passedAttacks.length})</h2>
+${passedRows ? `<table><thead><tr><th>Category</th><th>Point</th><th>Enc</th><th>Payload</th><th>HTTP</th></tr></thead><tbody>${passedRows}</tbody></table>` : '<p class="meta">None.</p>'}
+<h2>False Positives (${fpRows ? d.fp : 0})</h2>
+${fpRows ? `<table><thead><tr><th>Category</th><th>Point</th><th>Payload</th><th>HTTP</th></tr></thead><tbody>${fpRows}</tbody></table>` : '<p class="meta">None.</p>'}
+</body></html>`;
+
+  const blob = new Blob([html], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `aws-waf-test-report-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.html`;
   a.click();
   URL.revokeObjectURL(url);
 }

@@ -1046,6 +1046,8 @@ function showReport() {
   showPointReport();
   // The stylesheet hides the panel, so an empty value would keep it hidden
   panel.style.display = 'block';
+  // The panel renders above the log, so bring it into view when requested
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function showPointReport() {

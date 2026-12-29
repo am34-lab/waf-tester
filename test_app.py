@@ -141,6 +141,14 @@ class WireTest(unittest.TestCase):
         self.batch(categories=["WP-PathTraversal"], method="GET")
         self.assertIn("/../../../wp-config.php", [seen[1] for seen in self.server.seen])
 
+    def test_wordpress_path_tests_are_always_get(self):
+        for method in ("GET", "POST", "PUT"):
+            self.server.seen.clear()
+            self.batch(categories=["WP-Enumeration", "WP-PathTraversal", "WP-PluginExploit"],
+                       method=method)
+            methods = {seen[0] for seen in self.server.seen}
+            self.assertEqual(methods, {"GET"}, method)
+
     def test_wordpress_bodies_are_sent_when_method_is_get(self):
         self.batch(categories=["WP-XMLRPC", "WP-LoginBrute"], method="GET")
         self.assertEqual({seen[0] for seen in self.server.seen}, {"POST"})

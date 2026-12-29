@@ -153,7 +153,8 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 
 - **XXE** — 本文全体を XML (`application/xml`) として送信
 - **File Upload / WP-ShellUpload** — multipart/form-data のファイルとして送信
-- **WP-XMLRPC / WP-LoginBrute / WordPress のパス系 / AWS-BotControl-UA** — それぞれ専用の形式で送信
+- **WP-XMLRPC / WP-LoginBrute / AWS-BotControl-UA** — それぞれ専用の形式で送信
+- **WordPress のパス系 (Enumeration / PathTraversal / PluginExploit)** — HTTP Method の選択にかかわらず GET で送信
 
 JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。All ではこの組み合わせ (ヘッダーを含む) を自動で除外します。
 

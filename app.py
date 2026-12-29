@@ -451,6 +451,12 @@ REQUEST_SHAPES = {
     "WP-LoginBrute": "form",
 }
 
+# Request shapes that are always sent with a fixed method, whatever the UI selects.
+# Enumeration, traversal and plugin probes are GET requests for specific URLs.
+SHAPE_METHODS = {
+    "path": "GET",
+}
+
 # Harmless counterpart of each request shape
 BASELINE_PAYLOADS = {
     "param": "hello",
@@ -826,7 +832,8 @@ def run_batch_test():
     def send(cat, payload, enc, point):
         url, headers, body, sent_as = build_request(
             cat, payload, enc, target_url, point, custom_headers)
-        return send_request(url, method, headers, body, timeout, follow_redirects), sent_as
+        shape_method = SHAPE_METHODS.get(REQUEST_SHAPES.get(cat), method)
+        return send_request(url, shape_method, headers, body, timeout, follow_redirects), sent_as
 
     baselines = {}
 

@@ -139,6 +139,7 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 
 ペイロードを挿入する箇所を指定します:
 
+- **All** — 以下のすべてを順に試し、カテゴリとインジェクションポイントごとの Block Rate を表で比較
 - **Body Parameter** — `test=<payload>` としてリクエストボディに挿入 (HTTP Method が GET の場合は POST で送信)
 - **JSON Body** — `{"test": "<payload>"}` として送信。NoSQL Injection の `{"$ne": 1}` などは文字列ではなくオブジェクトとして送信し、Unicode は JSON のエスケープとして送信
 - **XML Body** — `<root><test><payload></test></root>` として送信
@@ -154,7 +155,9 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 - **File Upload / WP-ShellUpload** — multipart/form-data のファイルとして送信
 - **WP-XMLRPC / WP-LoginBrute / WordPress のパス系 / AWS-BotControl-UA** — それぞれ専用の形式で送信
 
-JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。
+JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。All ではこの組み合わせ (ヘッダーを含む) を自動で除外します。
+
+All はリクエスト数が大幅に増えます (初期設定で約1,450件)。WAF のレート制限を超えると、検知ではない Blocked が混ざるため、Request Delay を 200ms 以上にすることをお勧めします。
 
 ### 5. テスト実行
 

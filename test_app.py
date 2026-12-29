@@ -162,6 +162,35 @@ class WireTest(unittest.TestCase):
         self.assertEqual([row["index"] for row in rows], list(range(1, 2201)))
         self.assertEqual(sum(row["status"] == "blocked" for row in rows), 201)  # +1 baseline
 
+    def test_all_injection_points(self):
+        self.server.reject = lambda target, body: body.startswith('{"test"') and "exec" in body
+        rows = self.batch(categories=["SSI", "XXE", "Legit-Names"],
+                          encodings=["plain", "url"], injection_point="all")
+        def count(cat, point):
+            return sum(row["category"] == cat and row["injection_point"] == point for row in rows)
+        for point in waf.INJECTION_POINTS:
+            encodings = 2 if point in waf.URL_ENCODED_POINTS else 1
+            self.assertEqual(count("SSI", point), 4 * encodings, point)
+            self.assertEqual(count("Legit-Names", point), 6, point)
+        self.assertEqual(count("XXE", ""), 6)
+        self.assertEqual({row["injection_point"] for row in rows if row["status"] == "blocked"}, {"json"})
+        self.assertEqual([row["index"] for row in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual(self.warnings, [])
+
+        rows = self.batch(categories=["SSI"], encodings=["url"], injection_point="all")
+        self.assertEqual({row["encoding"] for row in rows if row["injection_point"] == "json"}, {"plain"})
+
+    def test_all_injection_points_judges_each_point_separately(self):
+        self.server.reject = lambda target, body: body.startswith("<root>")
+        rows = self.batch(categories=["SSI"], injection_point="all")
+        self.assertEqual({row["injection_point"] for row in rows if row["status"] == "error"}, {"xml"})
+        self.assertEqual(len(self.warnings), 1)
+
+        self.server.reject = lambda target, body: False
+        self.server.limit = len(self.server.seen) + 20
+        self.batch(categories=["SSI"], injection_point="all")
+        self.assertIn("during the test", self.warnings[-1])
+
     def test_blocks_shared_with_harmless_requests_are_errors(self):
         self.server.reject = lambda target, body: target == "/wp-login.php"
         rows = self.batch(categories=["WP-LoginBrute", "SSI"])

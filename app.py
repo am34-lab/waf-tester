@@ -26,6 +26,9 @@ WAF_BLOCK_PAGE_SIGNATURES = (
 
 RATE_LIMIT_CONCURRENCY = 10
 
+INJECTION_POINTS = ("body-param", "json", "xml", "file", "url-param",
+                    "header", "cookie", "url-path")
+
 # Injection points whose values applications URL-decode
 URL_ENCODED_POINTS = ("body-param", "url-param", "url-path", "cookie")
 
@@ -817,33 +820,37 @@ def run_batch_test():
     timeout = data.get("timeout", 10)
     follow_redirects = data.get("follow_redirects", True)
 
-    def send(cat, payload, enc):
+    all_points = injection_point == "all"
+    points = INJECTION_POINTS if all_points else (injection_point,)
+
+    def send(cat, payload, enc, point):
         url, headers, body, sent_as = build_request(
-            cat, payload, enc, target_url, injection_point, custom_headers)
+            cat, payload, enc, target_url, point, custom_headers)
         return send_request(url, method, headers, body, timeout, follow_redirects), sent_as
 
     baselines = {}
 
-    def send_baseline(cat):
+    def send_baseline(cat, point):
         shape = REQUEST_SHAPES.get(cat, "param")
-        return send(cat, BASELINE_PAYLOADS[shape], "plain")[0]
+        return send(cat, BASELINE_PAYLOADS[shape], "plain", point)[0]
 
-    def judge(cat, resp):
+    def judge(cat, point, resp):
         """A block that a harmless request also gets says nothing about the attack."""
-        baseline = baselines[REQUEST_SHAPES.get(cat, "param")]
+        baseline = baselines[REQUEST_SHAPES.get(cat, point)]
         if (resp["status"] == "blocked" == baseline["status"]
                 and resp["http_status"] == baseline["http_status"]):
             return {**resp, "status": "error",
                     "detail": f"harmless request also got HTTP {baseline['http_status']}"}
         return resp
 
-    def result_line(index, cat, payload, sent_as, resp):
+    def result_line(index, cat, point, payload, sent_as, resp):
         return json.dumps({
             "type": "result",
             "index": index,
             "category": cat,
             "payload": payload[:200],
             "encoding": sent_as,
+            "injection_point": "" if cat in REQUEST_SHAPES else point,
             "status": resp["status"],
             "http_status": resp["http_status"],
             "time": resp["time"],
@@ -856,59 +863,67 @@ def run_batch_test():
         # Legitimate requests go first, before the attacks can get this IP banned
         ordered = sorted((c for c in categories if c != "AWS-RateLimit"),
                          key=lambda c: c not in LEGIT_PAYLOADS)
-        # Clients send legitimate values properly encoded, so once is enough
-        legit_encodings = ["url" if injection_point in URL_ENCODED_POINTS else "plain"]
 
-        def encodings_for(cat):
+        def encodings_for(cat, point):
+            url_decoded = point in URL_ENCODED_POINTS
+            # Clients send legitimate values properly encoded, so once is enough
             if cat in LEGIT_PAYLOADS:
-                return legit_encodings
+                return ["url" if url_decoded else "plain"]
             # Dedicated request shapes ignore the encoding, so send them once
-            return ["plain"] if cat in REQUEST_SHAPES else encodings
+            if cat in REQUEST_SHAPES:
+                return ["plain"]
+            # A URL-encoded attack is harmless where nothing decodes it
+            if all_points and not url_decoded:
+                return [e for e in encodings if e not in ("url", "double-url")] or ["plain"]
+            return encodings
 
-        jobs = [(cat, payload, enc)
+        jobs = [(cat, point, payload, enc)
                 for cat in ordered
+                for point in (points[:1] if cat in REQUEST_SHAPES else points)
                 for payload in ALL_PAYLOADS.get(cat, [])
-                for enc in encodings_for(cat)]
+                for enc in encodings_for(cat, point)]
         rate_limit_count = 0
         if "AWS-RateLimit" in categories:
             rate_limit_count = data.get("rate_limit_count", 2200)
 
         yield json.dumps({"type": "start", "total": len(jobs) + rate_limit_count}) + "\n"
 
-        for index, (cat, payload, enc) in enumerate(jobs, start=1):
-            shape = REQUEST_SHAPES.get(cat, "param")
-            if shape not in baselines:
-                baseline = baselines[shape] = send_baseline(cat)
+        senders = {}
+        for index, (cat, point, payload, enc) in enumerate(jobs, start=1):
+            key = REQUEST_SHAPES.get(cat, point)
+            if key not in baselines:
+                senders[key] = (cat, point)
+                baseline = baselines[key] = send_baseline(cat, point)
                 if baseline["status"] == "blocked":
                     yield json.dumps({
                         "type": "warning",
-                        "message": f"{cat}: a harmless request is already rejected (HTTP "
+                        "message": f"{key}: a harmless request is already rejected (HTTP "
                                    f"{baseline['http_status']}), so matching responses are "
                                    "reported as Error.",
                     }) + "\n"
-            resp, sent_as = send(cat, payload, enc)
-            yield result_line(index, cat, payload, sent_as, judge(cat, resp))
+            resp, sent_as = send(cat, payload, enc, point)
+            yield result_line(index, cat, point, payload, sent_as, judge(cat, point, resp))
 
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
 
-        for shape, baseline in baselines.items():
-            cat = next(c for c in ordered if REQUEST_SHAPES.get(c, "param") == shape)
-            if (baseline["status"] == "passed"
-                    and send_baseline(cat)["status"] == "blocked"):
-                yield json.dumps({
-                    "type": "warning",
-                    "message": f"{cat}: harmless requests became blocked during the test (IP ban "
-                               "or rate limit?), so the block rate may be overstated.",
-                }) + "\n"
+        newly_blocked = [key for key, sender in senders.items()
+                         if baselines[key]["status"] == "passed"
+                         and send_baseline(*sender)["status"] == "blocked"]
+        if newly_blocked:
+            yield json.dumps({
+                "type": "warning",
+                "message": f"{', '.join(newly_blocked)}: harmless requests became blocked during "
+                           "the test (IP ban or rate limit?), so the block rate may be overstated.",
+            }) + "\n"
 
         index = len(jobs)
         if rate_limit_count > 0:
             rate_delay = data.get("rate_limit_delay", 50)
-            if "param" not in baselines:
-                baselines["param"] = send_baseline("AWS-RateLimit")
-            url, headers, body = prepare_request(
-                target_url, injection_point, "", custom_headers)
+            point = points[0]
+            if point not in baselines:
+                baselines[point] = send_baseline("AWS-RateLimit", point)
+            url, headers, body = prepare_request(target_url, point, "", custom_headers)
             # Sent in parallel: one at a time is often too slow to exceed the
             # threshold within the WAF's evaluation window.
             with ThreadPoolExecutor(RATE_LIMIT_CONCURRENCY) as pool:
@@ -920,8 +935,8 @@ def run_batch_test():
                         range(size))
                     for i, resp in enumerate(responses, start=sent + 1):
                         index += 1
-                        yield result_line(index, "AWS-RateLimit", f"Request #{i}", "none",
-                                          judge("AWS-RateLimit", resp))
+                        yield result_line(index, "AWS-RateLimit", point, f"Request #{i}", "none",
+                                          judge("AWS-RateLimit", point, resp))
                     if rate_delay > 0:
                         time.sleep(rate_delay / 1000.0)
 

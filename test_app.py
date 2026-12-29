@@ -21,7 +21,8 @@ class EchoHandler(socketserver.StreamRequestHandler):
         body = self.rfile.read(int(headers.get("content-length", 0))).decode()
         with self.server.lock:
             self.server.seen.append((method, target, headers, body))
-            limited = len(self.server.seen) > self.server.limit
+            limited = (len(self.server.seen) > self.server.limit
+                       or self.server.reject(target, body))
         status = "403 Forbidden" if limited else "200 OK"
         self.wfile.write(f"HTTP/1.1 {status}\r\nContent-Length: 2\r\n"
                          "Connection: close\r\n\r\nok".encode())
@@ -37,6 +38,7 @@ class WireTest(unittest.TestCase):
         self.server = Server(("127.0.0.1", 0), EchoHandler)
         self.server.seen, self.server.limit = [], float("inf")
         self.server.lock = threading.Lock()
+        self.server.reject = lambda target, body: False
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
@@ -54,6 +56,7 @@ class WireTest(unittest.TestCase):
         response = waf.app.test_client().post("/api/test/batch", json={
             "target_url": self.url, "delay": 0, "rate_limit_delay": 0, **options})
         rows = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
+        self.warnings = [row["message"] for row in rows if row["type"] == "warning"]
         return [row for row in rows if row["type"] == "result"]
 
     def test_payloads_arrive_intact(self):
@@ -91,14 +94,43 @@ class WireTest(unittest.TestCase):
         self.assertEqual(self.send("x", "url-param")[2]["user-agent"], waf.BROWSER_USER_AGENT)
         custom = self.send("x", "url-param", custom_headers={"user-agent": "mine"})
         self.assertEqual(custom[2]["user-agent"], "mine")
+        self.server.seen.clear()
         self.batch(categories=["AWS-BotControl-UA"], custom_headers={"user-agent": "mine"})
-        self.assertEqual(self.server.seen[-1][2]["user-agent"], "httpx")
+        agents = [seen[2]["user-agent"] for seen in self.server.seen]
+        self.assertIn("httpx", agents)
+        self.assertNotIn("mine", agents)
 
     def test_rate_limit_default_exceeds_template_threshold(self):
         self.server.limit = 2000
         rows = self.batch(categories=["AWS-RateLimit"])
         self.assertEqual([row["index"] for row in rows], list(range(1, 2201)))
-        self.assertEqual(sum(row["status"] == "blocked" for row in rows), 200)
+        self.assertEqual(sum(row["status"] == "blocked" for row in rows), 201)  # +1 baseline
+
+    def test_blocks_shared_with_harmless_requests_are_errors(self):
+        self.server.reject = lambda target, body: target == "/wp-login.php"
+        rows = self.batch(categories=["WP-LoginBrute", "SSI"])
+        self.assertEqual({row["status"] for row in rows if row["category"] == "WP-LoginBrute"}, {"error"})
+        self.assertEqual({row["status"] for row in rows if row["category"] == "SSI"}, {"passed"})
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("already rejected", self.warnings[0])
+
+    def test_warns_when_ip_gets_blocked_during_the_test(self):
+        self.server.limit = 3
+        self.batch(categories=["SSI"])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("during the test", self.warnings[0])
+
+    def test_legitimate_requests(self):
+        self.server.reject = lambda target, body: "Brien" in body or "exec" in body
+        rows = self.batch(categories=["SSI", *waf.LEGIT_PAYLOADS], encodings=["plain", "base64"])
+        legit = [row for row in rows if row["category"] in waf.LEGIT_PAYLOADS]
+        self.assertEqual(rows[:len(legit)], legit)
+        self.assertEqual(len(legit), sum(map(len, waf.LEGIT_PAYLOADS.values())))
+        self.assertEqual([row["payload"] for row in legit if row["status"] == "blocked"], ["O'Brien"])
+        for point in ("header", "cookie", "url-param", "url-path"):
+            rows = self.batch(categories=list(waf.LEGIT_PAYLOADS), injection_point=point)
+            self.assertEqual({row["status"] for row in rows}, {"passed"}, point)
+        self.assertEqual(self.warnings, [])
 
 
 class ClassificationTest(unittest.TestCase):
@@ -127,8 +159,10 @@ class ClassificationTest(unittest.TestCase):
     def test_report_rate_ignores_errors_and_rate_limit(self):
         results = [{"category": "XSS", "status": s} for s in ("blocked", "passed", "error")]
         results += [{"category": "AWS-RateLimit", "status": "passed"}] * 5
+        results += [{"category": "Legit-Names", "status": s} for s in ("blocked", "passed", "passed", "passed")]
         report = waf.app.test_client().post("/api/report", json={"results": results}).get_json()
         self.assertEqual(report["summary"]["block_rate"], 50.0)
+        self.assertEqual(report["summary"]["false_positive_rate"], 25.0)
         self.assertEqual(len(report["passed_details"]), 1)
 
 

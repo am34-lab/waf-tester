@@ -11,21 +11,45 @@ Python (Flask) ベースのWAF(Web Application Firewall)検知テストツール
 
 ### 必要なもの
 
+- Git
 - Python 3.9+
 
-### インストール
+### 1. コードを取得
 
 ```bash
+git clone https://github.com/am34-lab/waf-tester.git
+cd waf-tester
+```
+
+以降のコマンドは、この `waf-tester` フォルダーで実行します。
+
+### 2. インストール
+
+macOS / Linux:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 起動
+Windows (PowerShell):
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### 3. 起動
 
 ```bash
 python app.py
 ```
 
-ブラウザで `http://localhost:5000` を開きます。
+ブラウザで `http://localhost:5000` を開きます。終了するときは `Ctrl+C` を押します。
+
+次回からは、`waf-tester` フォルダーで仮想環境を有効にして (`source .venv/bin/activate`、Windows は `.venv\Scripts\Activate.ps1`)、`python app.py` を実行します。
 
 ツールには認証がないため、起動したコンピューターからのみ接続できます。別のコンピューターから使う場合は、公開せずに SSH トンネルを使用してください。
 
@@ -33,15 +57,32 @@ python app.py
 ssh -N -L 5000:localhost:5000 USER@HOST
 ```
 
+### 更新
+
+```bash
+git pull
+pip install -r requirements.txt
+```
+
 ## AWS WAF 検証環境 (CloudFormation)
 
 `cloudformation.yaml` で、AWS WAF を適用した ALB と、このツールを動かす EC2 を作成できます。ALB は WAF を通過したリクエストすべてに 200 を返します。
+
+必要なものは、設定済みの AWS CLI と、デプロイ先リージョンの EC2 キーペアです。ツールは EC2 が自動で取得するため、手元でのインストールと起動は不要です。
+
+テンプレートを使うので、先に「1. コードを取得」を済ませ、`waf-tester` フォルダーで実行します。
 
 ```bash
 aws cloudformation deploy \
   --template-file cloudformation.yaml \
   --stack-name waf-test \
   --parameter-overrides KeyPairName=YOUR_KEY AllowedSSHCidr=YOUR_IP/32
+```
+
+完了したら、接続に必要な情報を表示します。
+
+```bash
+aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outputs"
 ```
 
 ツールには認証がないため、外部には公開していません。出力の `TunnelCommand` で SSH トンネルを張り、`http://localhost:5000` を開いて `ALBDNS` をターゲットに指定します。WAF のログは CloudWatch Logs の `WAFLogGroupName` に出力されます。

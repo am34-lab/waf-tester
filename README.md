@@ -89,14 +89,19 @@ pip install -r requirements.txt
 
 必要なものは、設定済みの AWS CLI と、デプロイ先リージョンの EC2 キーペアです。ツールは EC2 が自動で取得するため、手元でのインストールと起動は不要です。
 
+> **権限について**: CLI 利用者に EC2・ALB・WAF の作成権限が直接なく、CloudFormation のサービスロール経由でリソースを作成する構成の場合は、`--role-arn` でそのロールを渡してください。付けないと権限不足で失敗します。ロールには、このテンプレートが作成するリソース (EC2・ALB・WAF・VPC・CloudWatch Logs など) の作成権限が必要です。
+
 テンプレートを使うので、先に「1. コードを取得」を済ませ、`waf-tester` フォルダーで実行します。
 
 ```bash
 aws cloudformation deploy \
   --template-file cloudformation.yaml \
   --stack-name waf-test \
-  --parameter-overrides KeyPairName=YOUR_KEY AllowedSSHCidr=YOUR_IP/32
+  --parameter-overrides KeyPairName=YOUR_KEY AllowedSSHCidr=YOUR_IP/32 \
+  --role-arn arn:aws:iam::<ACCOUNT_ID>:role/<CFN_SERVICE_ROLE>
 ```
+
+`--role-arn` は、CLI 利用者自身に EC2・ALB・WAF の作成権限があり、その利用者の権限で直接デプロイできる場合は不要です。
 
 完了したら、接続に必要な情報を表示します。
 

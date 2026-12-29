@@ -800,9 +800,9 @@ async function testConnection() {
     // DNS
     const dns = data.checks.dns;
     if (dns.status === 'ok') {
-      html += `<div class="check-row"><span class="check-icon check-ok">&#10003;</span><span>DNS: ${dns.ip} <span class="check-detail">(${dns.time}ms)</span></span></div>`;
+      html += `<div class="check-row"><span class="check-icon check-ok">&#10003;</span><span>DNS: ${escapeHtml(dns.ip)} <span class="check-detail">(${dns.time}ms)</span></span></div>`;
     } else {
-      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>DNS: ${dns.detail}</span></div>`;
+      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>DNS: ${escapeHtml(dns.detail)}</span></div>`;
     }
 
     // TCP
@@ -810,25 +810,25 @@ async function testConnection() {
     if (tcp.status === 'ok') {
       html += `<div class="check-row"><span class="check-icon check-ok">&#10003;</span><span>TCP port ${tcp.port} <span class="check-detail">(${tcp.time}ms)</span></span></div>`;
     } else {
-      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>TCP: ${tcp.detail}</span></div>`;
+      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>TCP: ${escapeHtml(tcp.detail)}</span></div>`;
     }
 
     // HTTP
     const http = data.checks.http;
     if (http.status === 'ok') {
       let httpDetail = `HTTP ${http.http_status} <span class="check-detail">(${http.time}ms)`;
-      if (http.server) httpDetail += ` | Server: ${http.server}`;
-      if (http.powered_by) httpDetail += ` | ${http.powered_by}`;
+      if (http.server) httpDetail += ` | Server: ${escapeHtml(http.server)}`;
+      if (http.powered_by) httpDetail += ` | ${escapeHtml(http.powered_by)}`;
       httpDetail += `</span>`;
       if (http.redirected) httpDetail += `<br><span class="check-detail" style="margin-left:26px;">Redirected to: ${escapeHtml(http.final_url)}</span>`;
       if (http.waf_headers && Object.keys(http.waf_headers).length > 0) {
         httpDetail += `<br><span class="check-detail" style="margin-left:26px;color:var(--aws-orange)">`;
-        Object.entries(http.waf_headers).forEach(([k, v]) => { httpDetail += `${k}: ${v} | `; });
+        Object.entries(http.waf_headers).forEach(([k, v]) => { httpDetail += `${escapeHtml(k)}: ${escapeHtml(v)} | `; });
         httpDetail += `</span>`;
       }
       html += `<div class="check-row"><span class="check-icon check-ok">&#10003;</span><span>${httpDetail}</span></div>`;
     } else {
-      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>HTTP: ${http.detail}</span></div>`;
+      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>HTTP: ${escapeHtml(http.detail)}</span></div>`;
     }
 
     // WAF Probe
@@ -840,7 +840,7 @@ async function testConnection() {
         html += `<div class="check-row"><span class="check-icon check-fail">!</span><span>WAF Not Detected <span class="check-detail">(probe HTTP ${waf.http_status}, ${waf.time}ms - WAF may not be active)</span></span></div>`;
       }
     } else {
-      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>WAF Probe: ${waf.detail}</span></div>`;
+      html += `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>WAF Probe: ${escapeHtml(waf.detail)}</span></div>`;
     }
 
     resultDiv.innerHTML = html;
@@ -851,7 +851,7 @@ async function testConnection() {
       resultDiv.style.border = '1px solid rgba(239,68,68,0.3)';
     }
   } catch (e) {
-    resultDiv.innerHTML = `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>Error: ${e.message}</span></div>`;
+    resultDiv.innerHTML = `<div class="check-row"><span class="check-icon check-fail">&#10007;</span><span>Error: ${escapeHtml(e.message)}</span></div>`;
     resultDiv.style.border = '1px solid rgba(239,68,68,0.3)';
   }
 

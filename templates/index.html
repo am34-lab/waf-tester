@@ -469,7 +469,9 @@
           <option value="POST" selected>POST</option>
           <option value="PUT">PUT</option>
           <option value="PATCH">PATCH</option>
+          <option value="all">All (GET + POST)</option>
         </select>
+        <small style="color:var(--text-muted)">All は本文のないインジェクションポイントだけ GET と POST の両方を送ります。</small>
       </div>
       <div class="form-group">
         <label>Request Delay (ms)</label>
@@ -677,6 +679,7 @@
               <th>Category</th>
               <th>Payload</th>
               <th>Point</th>
+              <th>Method</th>
               <th>Enc</th>
               <th>Status</th>
               <th>HTTP</th>
@@ -979,6 +982,7 @@ function addLogRow(result) {
     <td>${result.category}</td>
     <td class="payload-cell" title="${(result.payload || '').replace(/"/g, '&quot;')}">${escapeHtml(result.payload || '')}</td>
     <td style="white-space:nowrap">${POINT_NAMES[result.injection_point] || '-'}</td>
+    <td>${result.method || '-'}</td>
     <td>${ENCODING_NAMES[result.encoding] || result.encoding}</td>
     <td><span class="status-badge status-${badge}" title="${escapeHtml(result.detail || '').replace(/"/g, '&quot;')}">${badgeText}</span></td>
     <td>${result.http_status || '-'}</td>
@@ -1202,10 +1206,10 @@ function stopTest() {
 
 function exportResults() {
   if (results.length === 0) { alert('No results to export.'); return; }
-  let csv = 'Index,Category,Payload,Encoding,Status,HTTP Status,Time(ms),Rule Group,Detail,Injection Point\n';
+  let csv = 'Index,Category,Payload,Encoding,Status,HTTP Status,Time(ms),Rule Group,Detail,Injection Point,Method\n';
   results.forEach(r => {
     const rg = r.rule_group || RULE_GROUP_MAP[r.category] || '';
-    csv += `${r.index},"${r.category}","${(r.payload || '').replace(/"/g, '""')}","${r.encoding}","${r.status}",${r.http_status},${r.time},"${rg}","${(r.detail || '').replace(/"/g, '""')}","${r.injection_point || ''}"\n`;
+    csv += `${r.index},"${r.category}","${(r.payload || '').replace(/"/g, '""')}","${r.encoding}","${r.status}",${r.http_status},${r.time},"${rg}","${(r.detail || '').replace(/"/g, '""')}","${r.injection_point || ''}","${r.method || ''}"\n`;
   });
   const blob = new Blob([csv], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);

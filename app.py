@@ -32,6 +32,10 @@ INJECTION_POINTS = ("body-param", "json", "xml", "file", "url-param",
 # Injection points whose values applications URL-decode
 URL_ENCODED_POINTS = ("body-param", "url-param", "url-path", "cookie")
 
+# Requests that carry a body: GET is coerced to POST, so GET and POST are identical
+BODY_SHAPES = ("xml-body", "xml", "form", "graphql", "json-raw", "upload")
+BODY_POINTS = ("body-param", "json", "xml", "file")
+
 PHP_SHELL = '<?php system($_GET["cmd"]); ?>'
 
 # Uploaded files: name -> (declared content type, content)
@@ -913,28 +917,38 @@ def run_batch_test():
     all_points = injection_point == "all"
     points = INJECTION_POINTS if all_points else (injection_point,)
 
-    def send(cat, payload, enc, point):
+    selected_methods = ["GET", "POST"] if method == "all" else [method]
+
+    def methods_for(cat, point):
+        # Path probes are always GET; body-bearing requests coerce GET to POST,
+        # so they run once. Only no-body points vary GET vs POST.
+        shape = REQUEST_SHAPES.get(cat)
+        if shape in SHAPE_METHODS:
+            return [SHAPE_METHODS[shape]]
+        has_body = shape in BODY_SHAPES or (shape is None and point in BODY_POINTS)
+        return ["POST"] if has_body else selected_methods
+
+    def send(cat, payload, enc, point, req_method):
         url, headers, body, sent_as = build_request(
             cat, payload, enc, target_url, point, custom_headers)
-        shape_method = SHAPE_METHODS.get(REQUEST_SHAPES.get(cat), method)
-        return send_request(url, shape_method, headers, body, timeout, follow_redirects), sent_as
+        return send_request(url, req_method, headers, body, timeout, follow_redirects), sent_as
 
     baselines = {}
 
-    def send_baseline(cat, point):
+    def send_baseline(cat, point, req_method):
         shape = REQUEST_SHAPES.get(cat, "param")
-        return send(cat, BASELINE_PAYLOADS[shape], "plain", point)[0]
+        return send(cat, BASELINE_PAYLOADS[shape], "plain", point, req_method)[0]
 
-    def judge(cat, point, resp):
+    def judge(key, resp):
         """A block that a harmless request also gets says nothing about the attack."""
-        baseline = baselines[REQUEST_SHAPES.get(cat, point)]
+        baseline = baselines[key]
         if (resp["status"] == "blocked" == baseline["status"]
                 and resp["http_status"] == baseline["http_status"]):
             return {**resp, "status": "error",
                     "detail": f"harmless request also got HTTP {baseline['http_status']}"}
         return resp
 
-    def result_line(index, cat, point, payload, sent_as, resp):
+    def result_line(index, cat, point, req_method, payload, sent_as, resp):
         return json.dumps({
             "type": "result",
             "index": index,
@@ -942,6 +956,7 @@ def run_batch_test():
             "payload": payload[:200],
             "encoding": sent_as,
             "injection_point": "" if cat in REQUEST_SHAPES else point,
+            "method": req_method,
             "status": resp["status"],
             "http_status": resp["http_status"],
             "time": resp["time"],
@@ -968,9 +983,10 @@ def run_batch_test():
                 return [e for e in encodings if e not in ("url", "double-url")] or ["plain"]
             return encodings
 
-        jobs = [(cat, point, payload, enc)
+        jobs = [(cat, point, m, payload, enc)
                 for cat in ordered
                 for point in (points[:1] if cat in REQUEST_SHAPES else points)
+                for m in methods_for(cat, point)
                 for payload in ALL_PAYLOADS.get(cat, [])
                 for enc in encodings_for(cat, point)]
         rate_limit_count = 0
@@ -980,25 +996,25 @@ def run_batch_test():
         yield json.dumps({"type": "start", "total": len(jobs) + rate_limit_count}) + "\n"
 
         senders = {}
-        for index, (cat, point, payload, enc) in enumerate(jobs, start=1):
-            key = REQUEST_SHAPES.get(cat, point)
+        for index, (cat, point, m, payload, enc) in enumerate(jobs, start=1):
+            key = (REQUEST_SHAPES.get(cat, point), m)
             if key not in baselines:
-                senders[key] = (cat, point)
-                baseline = baselines[key] = send_baseline(cat, point)
+                senders[key] = (cat, point, m)
+                baseline = baselines[key] = send_baseline(cat, point, m)
                 if baseline["status"] == "blocked":
                     yield json.dumps({
                         "type": "warning",
-                        "message": f"{key}: a harmless request is already rejected (HTTP "
+                        "message": f"{key[0]} ({m}): a harmless request is already rejected (HTTP "
                                    f"{baseline['http_status']}), so matching responses are "
                                    "reported as Error.",
                     }) + "\n"
-            resp, sent_as = send(cat, payload, enc, point)
-            yield result_line(index, cat, point, payload, sent_as, judge(cat, point, resp))
+            resp, sent_as = send(cat, payload, enc, point, m)
+            yield result_line(index, cat, point, m, payload, sent_as, judge(key, resp))
 
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
 
-        newly_blocked = [key for key, sender in senders.items()
+        newly_blocked = [f"{key[0]} ({key[1]})" for key, sender in senders.items()
                          if baselines[key]["status"] == "passed"
                          and send_baseline(*sender)["status"] == "blocked"]
         if newly_blocked:
@@ -1012,8 +1028,10 @@ def run_batch_test():
         if rate_limit_count > 0:
             rate_delay = data.get("rate_limit_delay", 50)
             point = points[0]
-            if point not in baselines:
-                baselines[point] = send_baseline("AWS-RateLimit", point)
+            rl_method = selected_methods[0]
+            key = (point, rl_method)
+            if key not in baselines:
+                baselines[key] = send_baseline("AWS-RateLimit", point, rl_method)
             url, headers, body = prepare_request(target_url, point, "", custom_headers)
             # Sent in parallel: one at a time is often too slow to exceed the
             # threshold within the WAF's evaluation window.
@@ -1021,13 +1039,13 @@ def run_batch_test():
                 for sent in range(0, rate_limit_count, RATE_LIMIT_CONCURRENCY):
                     size = min(RATE_LIMIT_CONCURRENCY, rate_limit_count - sent)
                     responses = pool.map(
-                        lambda _: send_request(url, method, headers, body,
+                        lambda _: send_request(url, rl_method, headers, body,
                                                timeout, follow_redirects),
                         range(size))
                     for i, resp in enumerate(responses, start=sent + 1):
                         index += 1
-                        yield result_line(index, "AWS-RateLimit", point, f"Request #{i}", "none",
-                                          judge("AWS-RateLimit", point, resp))
+                        yield result_line(index, "AWS-RateLimit", point, rl_method,
+                                          f"Request #{i}", "none", judge(key, resp))
                     if rate_delay > 0:
                         time.sleep(rate_delay / 1000.0)
 

@@ -1,11 +1,29 @@
+import re
 import time
 import urllib.parse
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, render_template, request, jsonify, Response
 import requests as http_requests
+from requests.structures import CaseInsensitiveDict
 
 app = Flask(__name__)
+
+BROWSER_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+# Phrases specific to WAF block pages; generic words such as "denied" also
+# appear in ordinary application pages.
+WAF_BLOCK_PAGE_SIGNATURES = (
+    "request blocked",
+    "the requested url was rejected",
+    "attention required! | cloudflare",
+    "incapsula incident id",
+    "mod_security",
+)
+
+RATE_LIMIT_CONCURRENCY = 10
 
 ATTACK_PAYLOADS = {
     "SQLi": [
@@ -396,52 +414,68 @@ def encode_payload(payload, encoding):
     elif encoding == "base64":
         return base64.b64encode(payload.encode()).decode()
     elif encoding == "unicode":
-        return "".join(
-            f"\\u{ord(c):04x}" if ord(c) > 127 else c for c in payload
-        )
+        utf16 = payload.encode("utf-16-be").hex()
+        return "".join(f"\\u{utf16[i:i + 4]}" for i in range(0, len(utf16), 4))
     return payload
 
 
+def is_waf_block_page(body):
+    body = (body or "").lower()
+    return any(signature in body for signature in WAF_BLOCK_PAGE_SIGNATURES)
+
+
 def classify_response(status_code, body, headers=None):
-    aws_waf_info = {}
-    if headers:
-        for h in ("x-amzn-waf-action", "x-amzn-requestid", "x-amz-cf-id", "server"):
-            if h in headers:
-                aws_waf_info[h] = headers[h]
+    headers = CaseInsensitiveDict(headers or {})
+    aws_waf_info = {
+        h: headers[h]
+        for h in ("x-amzn-waf-action", "x-amzn-requestid", "x-amz-cf-id", "server")
+        if h in headers
+    }
 
     if status_code == 0:
         return "error", aws_waf_info
+    # AWS WAF marks CAPTCHA (405) and Challenge (202) responses with this header
+    if "x-amzn-waf-action" in headers:
+        return "blocked", aws_waf_info
     # 3xx redirects are not WAF blocks
     if 300 <= status_code < 400:
         return "passed", aws_waf_info
-    if status_code in (403, 406, 429, 493):
+    if status_code in (403, 406, 429, 493) or is_waf_block_page(body):
         return "blocked", aws_waf_info
+    # A 5xx without a WAF block page is an origin/gateway failure: undecidable
     if status_code >= 500:
-        return "blocked", aws_waf_info
-    # Only check body keywords on non-redirect responses
-    if body and any(
-        word in body.lower()
-        for word in ["blocked", "forbidden", "denied", "request blocked",
-                     "not acceptable", "violation"]
-    ):
-        return "blocked", aws_waf_info
+        return "error", aws_waf_info
     return "passed", aws_waf_info
 
 
+def send_raw(url, method, headers, body, timeout, follow_redirects=True):
+    headers = CaseInsensitiveDict(headers)
+    headers.setdefault("User-Agent", BROWSER_USER_AGENT)
+    with http_requests.Session() as session:
+        prepared = session.prepare_request(
+            http_requests.Request(method, url, headers=headers, data=body))
+        # requests decodes %2e and collapses "../", which would defuse the
+        # payload, so put the original path and query back after preparation.
+        base = urllib.parse.urlsplit(prepared.url)
+        raw = urllib.parse.urlsplit(url)
+        prepared.url = urllib.parse.urlunsplit(
+            (base.scheme, base.netloc, raw.path or "/", raw.query, ""))
+        settings = session.merge_environment_settings(
+            prepared.url, {}, None, False, None)
+        return session.send(prepared, timeout=timeout,
+                            allow_redirects=follow_redirects, **settings)
+
+
 def send_request(url, method, headers, body, timeout, follow_redirects=True):
+    # GET cannot carry the payload body, so send those requests as POST
+    if method == "GET" and body is not None:
+        method = "POST"
     start = time.time()
     try:
-        if method == "GET":
-            resp = http_requests.get(url, headers=headers, timeout=timeout,
-                                     verify=False, allow_redirects=follow_redirects)
-        else:
-            resp = http_requests.request(method, url, headers=headers, data=body,
-                                         timeout=timeout, verify=False,
-                                         allow_redirects=follow_redirects)
+        resp = send_raw(url, method, headers, body, timeout, follow_redirects)
         elapsed = int((time.time() - start) * 1000)
-        resp_body = resp.text[:2000]
-        resp_headers = dict(resp.headers)
-        status, waf_info = classify_response(resp.status_code, resp_body, resp_headers)
+        status, waf_info = classify_response(
+            resp.status_code, resp.text[:2000], resp.headers)
         return {
             "http_status": resp.status_code,
             "time": elapsed,
@@ -458,6 +492,12 @@ def send_request(url, method, headers, body, timeout, follow_redirects=True):
                 "detail": str(e), "waf_info": {}}
 
 
+def escape_delimiters(payload, delimiters):
+    """Escape only what would cut the payload short; keep valid %XX as is."""
+    payload = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", payload)
+    return "".join(f"%{ord(c):02X}" if c in delimiters else c for c in payload)
+
+
 def prepare_request(target_url, injection_point, encoded_payload, custom_headers, is_bot_ua=False):
     headers = dict(custom_headers)
     url = target_url
@@ -469,16 +509,16 @@ def prepare_request(target_url, injection_point, encoded_payload, custom_headers
 
     if injection_point == "url-param":
         sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}test={encoded_payload}"
+        url = f"{url}{sep}test={escape_delimiters(encoded_payload, '&+#')}"
     elif injection_point == "url-path":
-        url = url.rstrip("/") + "/" + encoded_payload
+        url = url.rstrip("/") + "/" + escape_delimiters(encoded_payload, "?#")
     elif injection_point == "header":
         headers["X-Test"] = encoded_payload
     elif injection_point == "cookie":
         headers["Cookie"] = f"test={encoded_payload}"
     else:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-        body = f"test={encoded_payload}"
+        body = f"test={escape_delimiters(encoded_payload, '&+')}"
 
     return url, headers, body
 
@@ -537,7 +577,7 @@ def test_connection():
     try:
         resp = http_requests.get(target_url, timeout=timeout, verify=False,
                                  allow_redirects=True,
-                                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+                                 headers={"User-Agent": BROWSER_USER_AGENT})
         http_time = int((time.time() - start) * 1000)
         resp_headers = dict(resp.headers)
         server = resp_headers.get("server", resp_headers.get("Server", ""))
@@ -576,12 +616,10 @@ def test_connection():
             target_url,
             params={"test": "<script>alert(1)</script>"},
             timeout=timeout, verify=False, allow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+            headers={"User-Agent": BROWSER_USER_AGENT})
         waf_time = int((time.time() - start) * 1000)
-        waf_detected = waf_resp.status_code in (403, 406, 429, 493)
-        if not waf_detected and waf_resp.text:
-            waf_detected = any(w in waf_resp.text.lower() for w in
-                             ["blocked", "forbidden", "request blocked", "not acceptable"])
+        waf_detected = classify_response(
+            waf_resp.status_code, waf_resp.text[:2000], waf_resp.headers)[0] == "blocked"
         checks["waf_probe"] = {
             "status": "ok",
             "http_status": waf_resp.status_code,
@@ -636,7 +674,7 @@ def run_batch_test():
         )
         rate_limit_count = 0
         if "AWS-RateLimit" in categories:
-            rate_limit_count = data.get("rate_limit_count", 120)
+            rate_limit_count = data.get("rate_limit_count", 2200)
             total += rate_limit_count
 
         yield json.dumps({"type": "start", "total": total}) + "\n"
@@ -697,26 +735,33 @@ def run_batch_test():
 
         if "AWS-RateLimit" in categories and rate_limit_count > 0:
             rate_delay = data.get("rate_limit_delay", 50)
-            for i in range(rate_limit_count):
-                index += 1
-                url, headers, body = prepare_request(
-                    target_url, injection_point, "", custom_headers)
-                resp = send_request(url, method, headers, body, timeout, follow_redirects)
-                result = {
-                    "type": "result",
-                    "index": index,
-                    "category": "AWS-RateLimit",
-                    "payload": f"Request #{i + 1}",
-                    "encoding": "none",
-                    "status": resp["status"],
-                    "http_status": resp["http_status"],
-                    "time": resp["time"],
-                    "rule_group": "Rate-based Rule",
-                    "waf_info": resp.get("waf_info", {}),
-                }
-                yield json.dumps(result) + "\n"
-                if rate_delay > 0:
-                    time.sleep(rate_delay / 1000.0)
+            url, headers, body = prepare_request(
+                target_url, injection_point, "", custom_headers)
+            # Sent in parallel: one at a time is often too slow to exceed the
+            # threshold within the WAF's evaluation window.
+            with ThreadPoolExecutor(RATE_LIMIT_CONCURRENCY) as pool:
+                for sent in range(0, rate_limit_count, RATE_LIMIT_CONCURRENCY):
+                    size = min(RATE_LIMIT_CONCURRENCY, rate_limit_count - sent)
+                    responses = pool.map(
+                        lambda _: send_request(url, method, headers, body,
+                                               timeout, follow_redirects),
+                        range(size))
+                    for i, resp in enumerate(responses, start=sent + 1):
+                        index += 1
+                        yield json.dumps({
+                            "type": "result",
+                            "index": index,
+                            "category": "AWS-RateLimit",
+                            "payload": f"Request #{i}",
+                            "encoding": "none",
+                            "status": resp["status"],
+                            "http_status": resp["http_status"],
+                            "time": resp["time"],
+                            "rule_group": "Rate-based Rule",
+                            "waf_info": resp.get("waf_info", {}),
+                        }) + "\n"
+                    if rate_delay > 0:
+                        time.sleep(rate_delay / 1000.0)
 
         yield json.dumps({"type": "done"}) + "\n"
 
@@ -737,18 +782,21 @@ def generate_report():
         rule_group_stats[rg][r.get("status", "error")] += 1
 
     total = len(results)
-    blocked = sum(1 for r in results if r.get("status") == "blocked")
-    passed = sum(1 for r in results if r.get("status") == "passed")
+    # Requests sent before the rate limit triggers are not missed attacks
+    attacks = [r for r in results if r.get("category") != "AWS-RateLimit"]
+    blocked = sum(1 for r in attacks if r.get("status") == "blocked")
+    passed = sum(1 for r in attacks if r.get("status") == "passed")
+    judged = blocked + passed
 
     report = {
         "summary": {
             "total": total,
             "blocked": blocked,
             "passed": passed,
-            "block_rate": round(blocked / total * 100, 1) if total > 0 else 0,
+            "block_rate": round(blocked / judged * 100, 1) if judged > 0 else 0,
         },
         "rule_groups": rule_group_stats,
-        "passed_details": [r for r in results if r.get("status") == "passed"],
+        "passed_details": [r for r in attacks if r.get("status") == "passed"],
     }
     return jsonify(report)
 

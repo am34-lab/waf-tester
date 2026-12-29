@@ -64,17 +64,17 @@ python app.py
 
 ペイロードに適用するエンコーディングを選択します。複数選択可能で、選択した数だけリクエスト数が倍増します。
 
-- **Plain** — エンコードなし (そのまま送信)
+- **Plain** — エンコードなし (パラメータの区切りになる `&` `+` `#` などのみエスケープ)
 - **URL Encode** — URLエンコード
 - **Double URL** — 二重URLエンコード
 - **Base64** — Base64エンコード
-- **Unicode** — Unicodeエスケープ
+- **Unicode** — 全文字を `\uXXXX` 形式にエスケープ
 
 ### 4. インジェクションポイントを選択
 
 ペイロードを挿入する箇所を指定します:
 
-- **Body Parameter** — `test=<payload>` としてリクエストボディに挿入
+- **Body Parameter** — `test=<payload>` としてリクエストボディに挿入 (HTTP Method が GET の場合は POST で送信)
 - **URL Parameter** — `?test=<payload>` としてURLクエリに挿入
 - **Header** — `X-Test: <payload>` ヘッダーに挿入
 - **Cookie** — `Cookie: test=<payload>` に挿入
@@ -108,10 +108,13 @@ python app.py
 | レスポンス | 判定 |
 |-----------|------|
 | HTTP 403, 406, 429, 493 | Blocked |
-| HTTP 5xx | Blocked |
-| レスポンスボディに `blocked`, `forbidden`, `denied`, `waf` 等を含む | Blocked |
+| `x-amzn-waf-action` ヘッダーあり (AWS WAF の CAPTCHA / Challenge) | Blocked |
+| レスポンスボディにWAFのブロック画面特有の文言を含む (`Request blocked` 等) | Blocked |
+| 上記以外の HTTP 5xx (アプリ障害と区別できないため) | Error |
 | 上記以外の正常レスポンス | Passed |
 | ネットワークエラー / タイムアウト | Error |
+
+Block Rate は `Blocked / (Blocked + Passed)` で計算し、Error とレート制限テストは含めません。
 
 ## アーキテクチャ
 

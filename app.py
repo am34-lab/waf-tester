@@ -398,10 +398,74 @@ AWS_RULE_GROUP_MAP = {
     "CRLF": "General CRLF",
     "SSI": "General SSI",
     "Mail Injection": "General Mail Injection",
+    "Legit-Names": "Legitimate: Names",
+    "Legit-Text": "Legitimate: Text",
+    "Legit-Technical": "Legitimate: Technical Text",
+    "Legit-Structured": "Legitimate: Structured Data",
     **WP_RULE_GROUP_MAP,
 }
 
-ALL_PAYLOADS = {**ATTACK_PAYLOADS, **{k: v for k, v in AWS_WAF_PAYLOADS.items() if v}, **WP_PAYLOADS}
+# Categories sent in a dedicated request shape instead of the injection point
+REQUEST_SHAPES = {
+    "AWS-BotControl-UA": "UA",
+    "WP-Enumeration": "path",
+    "WP-PathTraversal": "path",
+    "WP-PluginExploit": "path",
+    "WP-XMLRPC": "xml",
+    "WP-LoginBrute": "form",
+}
+
+# Harmless counterpart of each request shape
+BASELINE_PAYLOADS = {
+    "param": "hello",
+    "UA": BROWSER_USER_AGENT,
+    "path": "/waf-tester-baseline",
+    "xml": '<?xml version="1.0"?><methodCall><methodName>demo.sayHello</methodName><params></params></methodCall>',
+    "form": "testcookie=1",
+}
+
+# Harmless values that resemble attacks. Blocking one is a false positive.
+LEGIT_PAYLOADS = {
+    "Legit-Names": [
+        "O'Brien",
+        "D'Angelo & Sons, Inc.",
+        "Smith; Jones | Partners",
+        "山田 太郎",
+        "株式会社Union Select",
+        "user+tag@example.com",
+    ],
+    "Legit-Text": [
+        "Please select a room from the list and confirm the order by Friday.",
+        "It's 10 or 20 dollars -- I'm not sure which.",
+        "The union will select a new leader; members can drop in at any time.",
+        "Is 1=1 always true in math class?",
+        "Can you script an alert for me?",
+        "お問い合わせ: 注文番号 #1234 の配送状況を教えてください。(至急)",
+        "Rock & roll > jazz, but blues < everything :)",
+        "Long feedback. " * 100,
+    ],
+    "Legit-Technical": [
+        "How do I use SELECT and WHERE in SQL?",
+        "Our script tag does not load on Safari",
+        "Run npm install && npm start to launch the app",
+        "The config file is in /etc on most Linux systems",
+        "Price formula: ${price} * {{quantity}}",
+        "if (a < b && c > d) return a;",
+        "C:\\Users\\Public\\Documents\\report.docx",
+    ],
+    "Legit-Structured": [
+        '{"name": "Alice", "tags": ["a", "b"], "active": true}',
+        "<p>Hello <strong>world</strong></p>",
+        '<?xml version="1.0"?><order><id>1</id></order>',
+        "**bold** and [link](https://example.com/docs?id=1&lang=ja)",
+        "https://example.com/search?q=select+shoes&page=2#results",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+        "2026-01-31T09:30:00+09:00",
+        "-1",
+    ],
+}
+
+ALL_PAYLOADS = {**LEGIT_PAYLOADS, **ATTACK_PAYLOADS, **{k: v for k, v in AWS_WAF_PAYLOADS.items() if v}, **WP_PAYLOADS}
 
 
 def encode_payload(payload, encoding):
@@ -513,9 +577,9 @@ def prepare_request(target_url, injection_point, encoded_payload, custom_headers
     elif injection_point == "url-path":
         url = url.rstrip("/") + "/" + escape_delimiters(encoded_payload, "?#")
     elif injection_point == "header":
-        headers["X-Test"] = encoded_payload
+        headers["X-Test"] = encoded_payload.encode()
     elif injection_point == "cookie":
-        headers["Cookie"] = f"test={encoded_payload}"
+        headers["Cookie"] = f"test={encoded_payload}".encode()
     else:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         body = f"test={escape_delimiters(encoded_payload, '&+')}"
@@ -523,10 +587,30 @@ def prepare_request(target_url, injection_point, encoded_payload, custom_headers
     return url, headers, body
 
 
+def build_request(category, payload, encoding, target_url, injection_point, custom_headers):
+    shape = REQUEST_SHAPES.get(category)
+    base = target_url.rstrip("/")
+    headers = dict(custom_headers)
+    if shape == "path":
+        return base + payload, headers, None, shape
+    if shape == "xml":
+        headers["Content-Type"] = "text/xml"
+        return base + "/xmlrpc.php", headers, payload, shape
+    if shape == "form":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        return base + "/wp-login.php", headers, payload, shape
+    if shape == "UA":
+        return (*prepare_request(target_url, injection_point, payload,
+                                 custom_headers, is_bot_ua=True), shape)
+    return (*prepare_request(target_url, injection_point, encode_payload(payload, encoding),
+                             custom_headers), encoding)
+
+
 @app.route("/")
 def index():
     return render_template("index.html",
                            categories=ATTACK_PAYLOADS,
+                           legit_categories=LEGIT_PAYLOADS,
                            aws_categories=AWS_WAF_PAYLOADS,
                            wp_categories=WP_PAYLOADS,
                            rule_group_map=AWS_RULE_GROUP_MAP)
@@ -665,76 +749,89 @@ def run_batch_test():
     timeout = data.get("timeout", 10)
     follow_redirects = data.get("follow_redirects", True)
 
+    def send(cat, payload, enc):
+        url, headers, body, sent_as = build_request(
+            cat, payload, enc, target_url, injection_point, custom_headers)
+        return send_request(url, method, headers, body, timeout, follow_redirects), sent_as
+
+    baselines = {}
+
+    def send_baseline(cat):
+        shape = REQUEST_SHAPES.get(cat, "param")
+        return send(cat, BASELINE_PAYLOADS[shape], "plain")[0]
+
+    def judge(cat, resp):
+        """A block that a harmless request also gets says nothing about the attack."""
+        baseline = baselines[REQUEST_SHAPES.get(cat, "param")]
+        if (resp["status"] == "blocked" == baseline["status"]
+                and resp["http_status"] == baseline["http_status"]):
+            return {**resp, "status": "error",
+                    "detail": f"harmless request also got HTTP {baseline['http_status']}"}
+        return resp
+
+    def result_line(index, cat, payload, sent_as, resp):
+        return json.dumps({
+            "type": "result",
+            "index": index,
+            "category": cat,
+            "payload": payload[:200],
+            "encoding": sent_as,
+            "status": resp["status"],
+            "http_status": resp["http_status"],
+            "time": resp["time"],
+            "detail": resp.get("detail", ""),
+            "rule_group": AWS_RULE_GROUP_MAP.get(cat, ""),
+            "waf_info": resp.get("waf_info", {}),
+        }) + "\n"
+
     def generate():
-        index = 0
-        total = sum(
-            len(ALL_PAYLOADS.get(cat, [])) * len(encodings)
-            for cat in categories
-            if cat != "AWS-RateLimit"
-        )
+        # Legitimate requests go first, before the attacks can get this IP banned
+        ordered = sorted((c for c in categories if c != "AWS-RateLimit"),
+                         key=lambda c: c not in LEGIT_PAYLOADS)
+        # Clients send legitimate values properly encoded, so once is enough
+        legit_encodings = ["plain" if injection_point == "header" else "url"]
+        jobs = [(cat, payload, enc)
+                for cat in ordered
+                for payload in ALL_PAYLOADS.get(cat, [])
+                for enc in (legit_encodings if cat in LEGIT_PAYLOADS else encodings)]
         rate_limit_count = 0
         if "AWS-RateLimit" in categories:
             rate_limit_count = data.get("rate_limit_count", 2200)
-            total += rate_limit_count
 
-        yield json.dumps({"type": "start", "total": total}) + "\n"
+        yield json.dumps({"type": "start", "total": len(jobs) + rate_limit_count}) + "\n"
 
-        for cat in categories:
-            if cat == "AWS-RateLimit":
-                continue
-            is_bot_ua = (cat == "AWS-BotControl-UA")
-            is_wp_path = (cat in ("WP-Enumeration", "WP-PathTraversal", "WP-PluginExploit"))
-            is_wp_xmlrpc = (cat == "WP-XMLRPC")
-            is_wp_login = (cat == "WP-LoginBrute")
-            for payload in ALL_PAYLOADS.get(cat, []):
-                for enc in encodings:
-                    index += 1
-                    if is_bot_ua:
-                        encoded_payload = payload
-                    elif is_wp_path or is_wp_xmlrpc or is_wp_login:
-                        encoded_payload = payload
-                    else:
-                        encoded_payload = encode_payload(payload, enc)
+        for index, (cat, payload, enc) in enumerate(jobs, start=1):
+            shape = REQUEST_SHAPES.get(cat, "param")
+            if shape not in baselines:
+                baseline = baselines[shape] = send_baseline(cat)
+                if baseline["status"] == "blocked":
+                    yield json.dumps({
+                        "type": "warning",
+                        "message": f"{cat}: a harmless request is already rejected (HTTP "
+                                   f"{baseline['http_status']}), so matching responses are "
+                                   "reported as Error.",
+                    }) + "\n"
+            resp, sent_as = send(cat, payload, enc)
+            yield result_line(index, cat, payload, sent_as, judge(cat, resp))
 
-                    if is_wp_path:
-                        url = target_url.rstrip("/") + payload
-                        headers = dict(custom_headers)
-                        body = None
-                    elif is_wp_xmlrpc:
-                        url = target_url.rstrip("/") + "/xmlrpc.php"
-                        headers = dict(custom_headers)
-                        headers["Content-Type"] = "text/xml"
-                        body = payload
-                    elif is_wp_login:
-                        url = target_url.rstrip("/") + "/wp-login.php"
-                        headers = dict(custom_headers)
-                        headers["Content-Type"] = "application/x-www-form-urlencoded"
-                        body = payload
-                    else:
-                        url, headers, body = prepare_request(
-                            target_url, injection_point, encoded_payload,
-                            custom_headers, is_bot_ua=is_bot_ua)
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
 
-                    resp = send_request(url, method, headers, body, timeout, follow_redirects)
-                    result = {
-                        "type": "result",
-                        "index": index,
-                        "category": cat,
-                        "payload": payload[:200],
-                        "encoding": "UA" if is_bot_ua else ("path" if is_wp_path else ("xml" if is_wp_xmlrpc else ("form" if is_wp_login else enc))),
-                        "status": resp["status"],
-                        "http_status": resp["http_status"],
-                        "time": resp["time"],
-                        "rule_group": AWS_RULE_GROUP_MAP.get(cat, ""),
-                        "waf_info": resp.get("waf_info", {}),
-                    }
-                    yield json.dumps(result) + "\n"
+        for shape, baseline in baselines.items():
+            cat = next(c for c in ordered if REQUEST_SHAPES.get(c, "param") == shape)
+            if (baseline["status"] == "passed"
+                    and send_baseline(cat)["status"] == "blocked"):
+                yield json.dumps({
+                    "type": "warning",
+                    "message": f"{cat}: harmless requests became blocked during the test (IP ban "
+                               "or rate limit?), so the block rate may be overstated.",
+                }) + "\n"
 
-                    if delay_ms > 0:
-                        time.sleep(delay_ms / 1000.0)
-
-        if "AWS-RateLimit" in categories and rate_limit_count > 0:
+        index = len(jobs)
+        if rate_limit_count > 0:
             rate_delay = data.get("rate_limit_delay", 50)
+            if "param" not in baselines:
+                baselines["param"] = send_baseline("AWS-RateLimit")
             url, headers, body = prepare_request(
                 target_url, injection_point, "", custom_headers)
             # Sent in parallel: one at a time is often too slow to exceed the
@@ -748,18 +845,8 @@ def run_batch_test():
                         range(size))
                     for i, resp in enumerate(responses, start=sent + 1):
                         index += 1
-                        yield json.dumps({
-                            "type": "result",
-                            "index": index,
-                            "category": "AWS-RateLimit",
-                            "payload": f"Request #{i}",
-                            "encoding": "none",
-                            "status": resp["status"],
-                            "http_status": resp["http_status"],
-                            "time": resp["time"],
-                            "rule_group": "Rate-based Rule",
-                            "waf_info": resp.get("waf_info", {}),
-                        }) + "\n"
+                        yield result_line(index, "AWS-RateLimit", f"Request #{i}", "none",
+                                          judge("AWS-RateLimit", resp))
                     if rate_delay > 0:
                         time.sleep(rate_delay / 1000.0)
 
@@ -783,7 +870,11 @@ def generate_report():
 
     total = len(results)
     # Requests sent before the rate limit triggers are not missed attacks
-    attacks = [r for r in results if r.get("category") != "AWS-RateLimit"]
+    attacks = [r for r in results if r.get("category") != "AWS-RateLimit"
+               and r.get("category") not in LEGIT_PAYLOADS]
+    legit = [r for r in results if r.get("category") in LEGIT_PAYLOADS]
+    false_positives = [r for r in legit if r.get("status") == "blocked"]
+    legit_judged = sum(1 for r in legit if r.get("status") in ("blocked", "passed"))
     blocked = sum(1 for r in attacks if r.get("status") == "blocked")
     passed = sum(1 for r in attacks if r.get("status") == "passed")
     judged = blocked + passed
@@ -794,9 +885,13 @@ def generate_report():
             "blocked": blocked,
             "passed": passed,
             "block_rate": round(blocked / judged * 100, 1) if judged > 0 else 0,
+            "false_positives": len(false_positives),
+            "false_positive_rate": round(len(false_positives) / legit_judged * 100, 1)
+                                   if legit_judged > 0 else 0,
         },
         "rule_groups": rule_group_stats,
         "passed_details": [r for r in attacks if r.get("status") == "passed"],
+        "false_positive_details": false_positives,
     }
     return jsonify(report)
 

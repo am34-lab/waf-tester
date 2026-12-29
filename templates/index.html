@@ -177,7 +177,7 @@
 
   .stats-bar {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     gap: 12px;
   }
   .stat-card {
@@ -193,6 +193,7 @@
   .stat-card.passed .value { color: var(--danger); }
   .stat-card.error .value { color: var(--warning); }
   .stat-card.rate .value { color: var(--accent); }
+  .stat-card.false-positive .value { color: var(--danger); }
 
   .progress-bar {
     width: 100%;
@@ -411,7 +412,7 @@
     border-bottom: 2px solid var(--border);
   }
   .tab {
-    padding: 8px 16px;
+    padding: 8px 10px;
     cursor: pointer;
     font-size: 13px;
     font-weight: 500;
@@ -498,6 +499,7 @@
         <div class="tab active" onclick="showTab('general', this)">General</div>
         <div class="tab" onclick="showTab('aws', this)">AWS WAF Rules</div>
         <div class="tab" onclick="showTab('wp', this)">WordPress</div>
+        <div class="tab" onclick="showTab('legit', this)">Legitimate</div>
       </div>
 
       <div id="tab-general">
@@ -511,6 +513,18 @@
           <button onclick="toggleAll(false, 'general')">Deselect All</button>
         </div>
         <div class="attack-grid" id="attackGrid"></div>
+      </div>
+
+      <div id="tab-legit" style="display:none;">
+        <div class="note">
+          Harmless requests that resemble attacks. Blocking one is a false positive.
+          Sent once each, before the attacks.
+        </div>
+        <div class="select-actions">
+          <button onclick="toggleAll(true, 'legit')">Select All</button>
+          <button onclick="toggleAll(false, 'legit')">Deselect All</button>
+        </div>
+        <div class="attack-grid" id="legitGrid"></div>
       </div>
 
       <div id="tab-wp" style="display:none;">
@@ -594,11 +608,16 @@
         <div class="value" id="statBlockRate">-</div>
         <div class="label">Block Rate</div>
       </div>
+      <div class="stat-card false-positive">
+        <div class="value" id="statFalsePositive">-</div>
+        <div class="label">False Positive</div>
+      </div>
     </div>
 
     <div class="panel" style="padding:12px;">
       <div class="progress-bar"><div class="fill" id="progressFill" style="width:0%"></div></div>
       <div style="text-align:center;margin-top:6px;font-size:12px;color:var(--text-muted);" id="progressLabel">Ready</div>
+      <div class="note" id="warnings" style="display:none;margin:8px 0 0;"></div>
     </div>
 
     <div class="report-panel" id="reportPanel">
@@ -657,9 +676,12 @@
 
 <script>
 const CATEGORIES = {{ categories | tojson }};
+const LEGIT_CATEGORIES = {{ legit_categories | tojson }};
 const AWS_CATEGORIES = {{ aws_categories | tojson }};
 const WP_CATEGORIES = {{ wp_categories | tojson }};
 const RULE_GROUP_MAP = {{ rule_group_map | tojson }};
+
+const LEGIT_GROUPS = new Set(Object.keys(LEGIT_CATEGORIES).map(c => RULE_GROUP_MAP[c]));
 
 const ENCODING_NAMES = {
   plain: 'Plain',
@@ -678,25 +700,26 @@ function showTab(tab, el) {
   document.getElementById('tab-general').style.display = tab === 'general' ? '' : 'none';
   document.getElementById('tab-aws').style.display = tab === 'aws' ? '' : 'none';
   document.getElementById('tab-wp').style.display = tab === 'wp' ? '' : 'none';
+  document.getElementById('tab-legit').style.display = tab === 'legit' ? '' : 'none';
   document.querySelectorAll('.tabs .tab').forEach(t => {
     t.classList.remove('active', 'aws-active');
   });
   el.classList.add(tab === 'aws' ? 'aws-active' : 'active');
 }
 
-const grid = document.getElementById('attackGrid');
-Object.keys(CATEGORIES).forEach(cat => {
-  const count = CATEGORIES[cat].length;
+[['attackGrid', 'general', CATEGORIES], ['legitGrid', 'legit', LEGIT_CATEGORIES]].forEach(([gridId, group, categories]) =>
+Object.keys(categories).forEach(cat => {
+  const count = categories[cat].length;
   const div = document.createElement('div');
   div.className = 'attack-option selected';
-  div.innerHTML = `<input type="checkbox" checked data-category="${cat}" data-group="general"/> <span>${cat} <small style="color:var(--text-muted)">(${count})</small></span>`;
+  div.innerHTML = `<input type="checkbox" checked data-category="${cat}" data-group="${group}"/> <span>${cat.replace('Legit-', '')} <small style="color:var(--text-muted)">(${count})</small></span>`;
   const cb = div.querySelector('input');
   cb.addEventListener('change', () => div.classList.toggle('selected', cb.checked));
   div.addEventListener('click', e => {
     if (e.target !== cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); }
   });
-  grid.appendChild(div);
-});
+  document.getElementById(gridId).appendChild(div);
+}));
 
 const wpGrid = document.getElementById('wpAttackGrid');
 Object.keys(WP_CATEGORIES).forEach(cat => {
@@ -739,7 +762,7 @@ Object.keys(AWS_CATEGORIES).forEach(cat => {
 });
 
 function toggleAll(state, group) {
-  const selector = group === 'aws' ? '#awsAttackGrid' : (group === 'wp' ? '#wpAttackGrid' : '#attackGrid');
+  const selector = { aws: '#awsAttackGrid', wp: '#wpAttackGrid', legit: '#legitGrid', general: '#attackGrid' }[group];
   document.querySelectorAll(`${selector} input[type="checkbox"]`).forEach(cb => {
     cb.checked = state;
     cb.closest('.attack-option').classList.toggle('selected', state);
@@ -839,11 +862,11 @@ async function testConnection() {
 let running = false;
 let abortController = null;
 let results = [];
-let stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0 };
+let stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0, legitBlocked: 0, legitPassed: 0 };
 let currentFilter = 'all';
 
 function getSelectedCategories() {
-  return Array.from(document.querySelectorAll('#attackGrid input:checked, #awsAttackGrid input:checked, #wpAttackGrid input:checked'))
+  return Array.from(document.querySelectorAll('#legitGrid input:checked, #attackGrid input:checked, #awsAttackGrid input:checked, #wpAttackGrid input:checked'))
     .map(cb => cb.dataset.category);
 }
 
@@ -885,6 +908,11 @@ function updateStats() {
     document.getElementById('statBlockRate').textContent =
       Math.round(stats.attackBlocked / tested * 100) + '%';
   }
+  const legit = stats.legitBlocked + stats.legitPassed;
+  if (legit > 0) {
+    document.getElementById('statFalsePositive').textContent =
+      Math.round(stats.legitBlocked / legit * 100) + '%';
+  }
 }
 
 function escapeHtml(str) {
@@ -899,12 +927,18 @@ function addLogRow(result) {
   tr.dataset.status = result.status;
   if (currentFilter !== 'all' && result.status !== currentFilter) tr.style.display = 'none';
   const ruleGroup = result.rule_group || RULE_GROUP_MAP[result.category] || '';
+  // For a legitimate request the colours are reversed: blocking it is the failure
+  let badge = result.status, badgeText = result.status.toUpperCase();
+  if (result.category in LEGIT_CATEGORIES && result.status !== 'error') {
+    badge = result.status === 'blocked' ? 'passed' : 'blocked';
+    if (result.status === 'blocked') badgeText = 'FALSE POSITIVE';
+  }
   tr.innerHTML = `
     <td>${result.index}</td>
     <td>${result.category}</td>
     <td class="payload-cell" title="${(result.payload || '').replace(/"/g, '&quot;')}">${escapeHtml(result.payload || '')}</td>
     <td>${ENCODING_NAMES[result.encoding] || result.encoding}</td>
-    <td><span class="status-badge status-${result.status}">${result.status.toUpperCase()}</span></td>
+    <td><span class="status-badge status-${badge}" title="${escapeHtml(result.detail || '').replace(/"/g, '&quot;')}">${badgeText}</span></td>
     <td>${result.http_status || '-'}</td>
     <td>${result.time}ms</td>
     <td class="rule-group-cell" title="${ruleGroup}">${ruleGroup}</td>
@@ -937,8 +971,9 @@ function showReport() {
   });
 
   Object.entries(groups).sort((a, b) => {
-    const rate = s => s.blocked / ((s.blocked + s.passed) || 1);
-    return rate(a[1]) - rate(b[1]);
+    const good = ([name, s]) =>
+      (LEGIT_GROUPS.has(name) ? s.passed : s.blocked) / ((s.blocked + s.passed) || 1);
+    return good(a) - good(b);
   }).forEach(([name, s]) => {
     const judged = s.blocked + s.passed;
     let rate = judged > 0 ? Math.round(s.blocked / judged * 100) : 0;
@@ -947,7 +982,8 @@ function showReport() {
       rate = s.blocked > 0 ? 100 : 0;
       rateText = s.blocked > 0 ? 'Triggered' : 'Not triggered';
     }
-    const rateClass = rate >= 80 ? 'rate-high' : rate >= 50 ? 'rate-mid' : 'rate-low';
+    const score = LEGIT_GROUPS.has(name) ? 100 - rate : rate;
+    const rateClass = score >= 80 ? 'rate-high' : rate >= 50 ? 'rate-mid' : 'rate-low';
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td style="font-size:12px;">${name}</td>
@@ -977,7 +1013,7 @@ async function startTest() {
   running = true;
   abortController = new AbortController();
   results = [];
-  stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0 };
+  stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0, legitBlocked: 0, legitPassed: 0 };
   document.getElementById('logBody').innerHTML = '';
   document.getElementById('logTable').style.display = '';
   document.getElementById('emptyState').style.display = 'none';
@@ -985,6 +1021,9 @@ async function startTest() {
   document.getElementById('btnStop').style.display = '';
   document.getElementById('reportPanel').style.display = 'none';
   document.getElementById('statBlockRate').textContent = '-';
+  document.getElementById('statFalsePositive').textContent = '-';
+  document.getElementById('warnings').style.display = 'none';
+  document.getElementById('warnings').innerHTML = '';
   updateStats();
 
   const method = document.getElementById('httpMethod').value;
@@ -1043,7 +1082,10 @@ async function startTest() {
           updateStats();
         } else if (data.type === 'result') {
           stats[data.status]++;
-          if (data.category !== 'AWS-RateLimit') {
+          if (data.category in LEGIT_CATEGORIES) {
+            if (data.status === 'blocked') stats.legitBlocked++;
+            if (data.status === 'passed') stats.legitPassed++;
+          } else if (data.category !== 'AWS-RateLimit') {
             if (data.status === 'blocked') stats.attackBlocked++;
             if (data.status === 'passed') stats.attackPassed++;
           }
@@ -1054,6 +1096,10 @@ async function startTest() {
           const progress = Math.round((data.index / totalExpected) * 100);
           document.getElementById('progressFill').style.width = progress + '%';
           document.getElementById('progressLabel').textContent = `Testing ${data.index} / ${totalExpected} (${progress}%)`;
+        } else if (data.type === 'warning') {
+          const warnings = document.getElementById('warnings');
+          warnings.style.display = '';
+          warnings.innerHTML += `<div>${escapeHtml(data.message)}</div>`;
         } else if (data.type === 'done') {
           document.getElementById('progressLabel').textContent = 'Complete';
           showReport();
@@ -1085,10 +1131,10 @@ function stopTest() {
 
 function exportResults() {
   if (results.length === 0) { alert('No results to export.'); return; }
-  let csv = 'Index,Category,Payload,Encoding,Status,HTTP Status,Time(ms),Rule Group\n';
+  let csv = 'Index,Category,Payload,Encoding,Status,HTTP Status,Time(ms),Rule Group,Detail\n';
   results.forEach(r => {
     const rg = r.rule_group || RULE_GROUP_MAP[r.category] || '';
-    csv += `${r.index},"${r.category}","${(r.payload || '').replace(/"/g, '""')}","${r.encoding}","${r.status}",${r.http_status},${r.time},"${rg}"\n`;
+    csv += `${r.index},"${r.category}","${(r.payload || '').replace(/"/g, '""')}","${r.encoding}","${r.status}",${r.http_status},${r.time},"${rg}","${(r.detail || '').replace(/"/g, '""')}"\n`;
   });
   const blob = new Blob([csv], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);

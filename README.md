@@ -41,13 +41,32 @@ py -m venv .venv
 pip install -r requirements.txt
 ```
 
+> `.venv\Scripts\Activate.ps1` で「スクリプトの実行が無効」と出る場合は、一度だけ次を実行してから再試行してください。
+>
+> ```powershell
+> Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+> ```
+
+WSL (Ubuntu など):
+
+Linux と同じ手順です。`python3 -m venv` でエラーが出る場合は、先に venv パッケージを入れてください。
+
+```bash
+sudo apt update && sudo apt install -y python3-venv
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+> WSL では、プロジェクトを `/mnt/c/...` ではなく WSL のホーム (`~`) 以下に置くと、動作が速く権限の問題も避けられます。
+
 ### 3. 起動
 
 ```bash
 python app.py
 ```
 
-ブラウザで `http://localhost:5000` を開きます。終了するときは `Ctrl+C` を押します。
+ブラウザで `http://localhost:5000` を開きます。終了するときは `Ctrl+C` を押します。WSL の場合も、Windows 側のブラウザから `http://localhost:5000` を開けます。
 
 次回からは、`waf-tester` フォルダーで仮想環境を有効にして (`source .venv/bin/activate`、Windows は `.venv\Scripts\Activate.ps1`)、`python app.py` を実行します。
 
@@ -183,6 +202,7 @@ All はリクエスト数が大幅に増えます (初期設定で約1,450件)�
 
 - **All / Blocked / Passed** ボタンで結果をフィルタリング
 - **Export CSV** で結果をCSVファイルとしてダウンロード
+- **Download Report** でレポート (集計・挿入箇所別・すり抜け・誤検知) を HTML ファイルとして保存
 
 ## API エンドポイント
 

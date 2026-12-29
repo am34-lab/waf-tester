@@ -154,6 +154,39 @@ class WireTest(unittest.TestCase):
         self.assertEqual({seen[0] for seen in self.server.seen}, {"POST"})
         self.assertTrue(all(seen[3] for seen in self.server.seen))
 
+    def test_new_shape_categories(self):
+        # GraphQL and prototype pollution go as raw JSON bodies to the target
+        for cat, ctype in (("GraphQL", "application/json"), ("Prototype Pollution", "application/json")):
+            self.server.seen.clear()
+            self.batch(categories=[cat], method="GET")
+            baseline = waf.BASELINE_PAYLOADS[waf.REQUEST_SHAPES[cat]]
+            sent = [seen for seen in self.server.seen
+                    if seen[0] == "POST" and seen[3] != baseline]
+            self.assertEqual([seen[3] for seen in sent], waf.ALL_PAYLOADS[cat])
+            self.assertEqual({seen[2]["content-type"] for seen in sent}, {ctype})
+
+    def test_http_header_category(self):
+        self.server.seen.clear()
+        self.batch(categories=["HTTP Header"], method="GET")
+        attacks = [seen for seen in self.server.seen
+                   if seen[2].get("x-test") != "hello"]  # drop the baseline
+        # Each payload "Name: value" becomes that request header
+        for payload, seen in zip(waf.ALL_PAYLOADS["HTTP Header"], attacks):
+            name, _, value = payload.partition(":")
+            self.assertEqual(seen[2].get(name.strip().lower()), value.strip())
+
+    def test_evasion_encodings_change_the_payload(self):
+        self.assertEqual(waf.encode_payload("SELECT 1=1", "mixed-case"), "sElEcT 1=1")
+        self.assertEqual(waf.encode_payload("a b c", "whitespace"), "a\tb\tc")
+        self.assertEqual(waf.encode_payload("<x>", "html-entity"), "&#60;&#120;&#62;")
+        # The transformed value must still reach the body intact
+        for encoding in ("mixed-case", "whitespace", "html-entity"):
+            for payload in PAYLOADS:
+                sent = waf.encode_payload(payload, encoding)
+                with self.subTest(encoding=encoding, payload=payload[:60]):
+                    _, _, _, body = self.send(sent, "body-param")
+                    self.assertEqual(unquote_plus(body), "test=" + unquote(sent))
+
     def test_user_agent(self):
         self.assertEqual(self.send("x", "url-param")[2]["user-agent"], waf.BROWSER_USER_AGENT)
         custom = self.send("x", "url-param", custom_headers={"user-agent": "mine"})

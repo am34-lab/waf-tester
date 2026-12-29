@@ -568,6 +568,9 @@
         <label><input type="checkbox" value="double-url" class="enc-opt"/> Double URL</label>
         <label><input type="checkbox" value="base64" class="enc-opt"/> Base64</label>
         <label><input type="checkbox" value="unicode" class="enc-opt"/> Unicode</label>
+        <label><input type="checkbox" value="mixed-case" class="enc-opt"/> Mixed Case</label>
+        <label><input type="checkbox" value="whitespace" class="enc-opt"/> Whitespace</label>
+        <label><input type="checkbox" value="html-entity" class="enc-opt"/> HTML Entity</label>
       </div>
 
       <h2>Injection Point</h2>
@@ -709,7 +712,10 @@ const ENCODING_NAMES = {
   'xml-body': 'XML',
   upload: 'File',
   object: 'Object',
-  none: '-'
+  none: '-',
+  'mixed-case': 'MixCase',
+  whitespace: 'WS',
+  'html-entity': 'HTMLEnt'
 };
 
 const POINT_NAMES = {

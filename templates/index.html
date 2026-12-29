@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AWS WAF Detection Tester</title>
+<title>WAF Detection Tester</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -440,7 +440,7 @@
 <body>
 
 <div class="header">
-  <h1>AWS WAF Detection Tester</h1>
+  <h1>WAF Detection Tester</h1>
   <span class="aws-badge">AWS WAF</span>
   <span class="badge">SECURITY TESTING</span>
   <span class="python-badge">Python / Flask</span>
@@ -1217,7 +1217,7 @@ function exportResults() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `aws-waf-test-results-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.csv`;
+  a.download = `waf-test-results-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -1316,7 +1316,7 @@ ${fpRows ? `<table><thead><tr><th>Category</th><th>Point</th><th>Payload</th><th
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `aws-waf-test-report-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.html`;
+  a.download = `waf-test-report-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.html`;
   a.click();
   URL.revokeObjectURL(url);
 }

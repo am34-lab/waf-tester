@@ -27,6 +27,27 @@ python app.py
 
 ブラウザで `http://localhost:5000` を開きます。
 
+ツールには認証がないため、起動したコンピューターからのみ接続できます。別のコンピューターから使う場合は、公開せずに SSH トンネルを使用してください。
+
+```bash
+ssh -N -L 5000:localhost:5000 USER@HOST
+```
+
+## AWS WAF 検証環境 (CloudFormation)
+
+`cloudformation.yaml` で、AWS WAF を適用した ALB と、このツールを動かす EC2 を作成できます。ALB は WAF を通過したリクエストすべてに 200 を返します。
+
+```bash
+aws cloudformation deploy \
+  --template-file cloudformation.yaml \
+  --stack-name waf-test \
+  --parameter-overrides KeyPairName=YOUR_KEY AllowedSSHCidr=YOUR_IP/32
+```
+
+ツールには認証がないため、外部には公開していません。出力の `TunnelCommand` で SSH トンネルを張り、`http://localhost:5000` を開いて `ALBDNS` をターゲットに指定します。WAF のログは CloudWatch Logs の `WAFLogGroupName` に出力されます。
+
+稼働中は料金がかかるため、終了後は `aws cloudformation delete-stack --stack-name waf-test` で削除してください。
+
 ## Usage
 
 ### 1. ターゲットを設定

@@ -899,4 +899,5 @@ def generate_report():
 if __name__ == "__main__":
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # No authentication: anyone who can reach this port can send attacks from here
+    app.run(host="127.0.0.1", port=5000)

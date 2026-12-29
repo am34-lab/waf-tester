@@ -538,9 +538,9 @@
         <div class="attack-grid" id="awsAttackGrid"></div>
 
         <div class="rate-limit-config" id="rateLimitConfig">
-          <label>Number of requests for rate limit test</label>
-          <input type="number" id="rateLimitCount" value="120" min="10" max="2000"/>
-          <label style="margin-top:8px;">Delay between requests (ms)</label>
+          <label>Number of requests (must exceed the WAF rate limit; template default is 2000 / 5 min)</label>
+          <input type="number" id="rateLimitCount" value="2200" min="10" max="25000"/>
+          <label style="margin-top:8px;">Delay between batches of 10 parallel requests (ms)</label>
           <input type="number" id="rateLimitDelay" value="50" min="0" max="5000"/>
         </div>
       </div>
@@ -559,7 +559,7 @@
       <h2>Injection Point</h2>
       <div class="form-group">
         <select id="injectionPoint">
-          <option value="body-param">Body Parameter</option>
+          <option value="body-param">Body Parameter (GET is sent as POST)</option>
           <option value="url-param">URL Parameter</option>
           <option value="header">Header (X-Test)</option>
           <option value="cookie">Cookie</option>
@@ -610,6 +610,7 @@
             <th>Total</th>
             <th>Blocked</th>
             <th>Passed</th>
+            <th>Error</th>
             <th>Block Rate</th>
             <th class="bar-cell">Coverage</th>
           </tr>
@@ -838,7 +839,7 @@ async function testConnection() {
 let running = false;
 let abortController = null;
 let results = [];
-let stats = { total: 0, blocked: 0, passed: 0, error: 0 };
+let stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0 };
 let currentFilter = 'all';
 
 function getSelectedCategories() {
@@ -878,10 +879,11 @@ function updateStats() {
   document.getElementById('statBlocked').textContent = stats.blocked;
   document.getElementById('statPassed').textContent = stats.passed;
   document.getElementById('statError').textContent = stats.error;
-  const tested = stats.blocked + stats.passed;
+  // Requests sent before the rate limit triggers are not missed attacks
+  const tested = stats.attackBlocked + stats.attackPassed;
   if (tested > 0) {
     document.getElementById('statBlockRate').textContent =
-      Math.round(stats.blocked / tested * 100) + '%';
+      Math.round(stats.attackBlocked / tested * 100) + '%';
   }
 }
 
@@ -935,11 +937,16 @@ function showReport() {
   });
 
   Object.entries(groups).sort((a, b) => {
-    const rateA = a[1].total > 0 ? a[1].blocked / a[1].total : 0;
-    const rateB = b[1].total > 0 ? b[1].blocked / b[1].total : 0;
-    return rateA - rateB;
+    const rate = s => s.blocked / ((s.blocked + s.passed) || 1);
+    return rate(a[1]) - rate(b[1]);
   }).forEach(([name, s]) => {
-    const rate = s.total > 0 ? Math.round(s.blocked / s.total * 100) : 0;
+    const judged = s.blocked + s.passed;
+    let rate = judged > 0 ? Math.round(s.blocked / judged * 100) : 0;
+    let rateText = judged > 0 ? rate + '%' : '-';
+    if (name === RULE_GROUP_MAP['AWS-RateLimit'] && judged > 0) {
+      rate = s.blocked > 0 ? 100 : 0;
+      rateText = s.blocked > 0 ? 'Triggered' : 'Not triggered';
+    }
     const rateClass = rate >= 80 ? 'rate-high' : rate >= 50 ? 'rate-mid' : 'rate-low';
     const tr = document.createElement('tr');
     tr.innerHTML = `
@@ -947,7 +954,8 @@ function showReport() {
       <td>${s.total}</td>
       <td style="color:var(--success)">${s.blocked}</td>
       <td style="color:var(--danger)">${s.passed}</td>
-      <td><strong>${rate}%</strong></td>
+      <td>${s.error}</td>
+      <td><strong>${rateText}</strong></td>
       <td class="bar-cell"><div class="block-rate-bar"><div class="fill ${rateClass}" style="width:${rate}%"></div></div></td>
     `;
     tbody.appendChild(tr);
@@ -969,7 +977,7 @@ async function startTest() {
   running = true;
   abortController = new AbortController();
   results = [];
-  stats = { total: 0, blocked: 0, passed: 0, error: 0 };
+  stats = { total: 0, blocked: 0, passed: 0, error: 0, attackBlocked: 0, attackPassed: 0 };
   document.getElementById('logBody').innerHTML = '';
   document.getElementById('logTable').style.display = '';
   document.getElementById('emptyState').style.display = 'none';
@@ -1000,8 +1008,8 @@ async function startTest() {
   };
 
   if (categories.includes('AWS-RateLimit')) {
-    payload.rate_limit_count = parseInt(document.getElementById('rateLimitCount').value) || 120;
-    payload.rate_limit_delay = parseInt(document.getElementById('rateLimitDelay').value) || 50;
+    payload.rate_limit_count = parseInt(document.getElementById('rateLimitCount').value) || 2200;
+    payload.rate_limit_delay = parseInt(document.getElementById('rateLimitDelay').value) || 0;
   }
 
   try {
@@ -1035,6 +1043,10 @@ async function startTest() {
           updateStats();
         } else if (data.type === 'result') {
           stats[data.status]++;
+          if (data.category !== 'AWS-RateLimit') {
+            if (data.status === 'blocked') stats.attackBlocked++;
+            if (data.status === 'passed') stats.attackPassed++;
+          }
           updateStats();
           results.push(data);
           addLogRow(data);

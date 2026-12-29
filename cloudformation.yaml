@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   AWS WAF Testing Environment - ALB + WAF + EC2
-  Deploys a VPC with ALB protected by AWS WAF Managed Rules,
-  and an EC2 instance running the WAF tester Flask app.
+  Deploys an ALB protected by AWS WAF Managed Rules that answers every
+  allowed request with 200, and an EC2 instance running the WAF tester
+  Flask app, reachable only through an SSH tunnel.
 
 Parameters:
   KeyPairName:
@@ -22,6 +23,15 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: Enable AWS WAF Bot Control (additional cost)
+  EnableWordPressRules:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable the PHP and WordPress rule groups (puts the web ACL slightly above 1500 WCU, small additional cost)
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 AMI, resolved for the current region
   RateLimit:
     Type: Number
     Default: 2000
@@ -31,21 +41,7 @@ Parameters:
 
 Conditions:
   UseBotControl: !Equals [!Ref EnableBotControl, 'true']
-
-Mappings:
-  RegionAMI:
-    ap-northeast-1:
-      AMI: ami-0d52744d6551d851e
-    ap-northeast-3:
-      AMI: ami-0d52744d6551d851e
-    ap-southeast-1:
-      AMI: ami-0d52744d6551d851e
-    us-east-1:
-      AMI: ami-0c7217cdde317cfec
-    us-west-2:
-      AMI: ami-0efcece6bed30fd98
-    eu-west-1:
-      AMI: ami-0905a3c97561e0b69
+  UseWordPressRules: !Equals [!Ref EnableWordPressRules, 'true']
 
 Resources:
   # ============================================================
@@ -130,16 +126,12 @@ Resources:
   ALBSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: ALB - allow HTTP/HTTPS from anywhere
+      GroupDescription: ALB - allow HTTP from anywhere
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: 0.0.0.0/0
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
           CidrIp: 0.0.0.0/0
       Tags:
         - Key: Name
@@ -148,13 +140,9 @@ Resources:
   EC2SecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: EC2 - allow traffic from ALB and SSH
+      GroupDescription: EC2 - allow SSH only
       VpcId: !Ref VPC
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 5000
-          ToPort: 5000
-          SourceSecurityGroupId: !Ref ALBSecurityGroup
         - IpProtocol: tcp
           FromPort: 22
           ToPort: 22
@@ -168,11 +156,12 @@ Resources:
   # ============================================================
   EC2Instance:
     Type: AWS::EC2::Instance
-    DependsOn: AttachGateway
+    # The bootstrap script needs internet access
+    DependsOn: [PublicRoute, SubnetRouteTableAssoc1]
     Properties:
       InstanceType: !Ref InstanceType
       KeyName: !Ref KeyPairName
-      ImageId: !FindInMap [RegionAMI, !Ref 'AWS::Region', AMI]
+      ImageId: !Ref LatestAmiId
       SubnetId: !Ref PublicSubnet1
       SecurityGroupIds:
         - !Ref EC2SecurityGroup
@@ -180,29 +169,19 @@ Resources:
         - Key: Name
           Value: waf-test-app
       UserData:
-        Fn::Base64: !Sub |
+        Fn::Base64: |
           #!/bin/bash
           set -e
-          yum update -y 2>/dev/null || apt-get update -y
-          yum install -y python3 python3-pip git 2>/dev/null || apt-get install -y python3 python3-pip git
+          dnf install -y python3 python3-pip git
 
-          mkdir -p /opt/waf-tester
+          git clone https://github.com/am34-lab/waf-tester.git /opt/waf-tester
           cd /opt/waf-tester
+          python3 -m venv venv
+          venv/bin/pip install -r requirements.txt 'gunicorn>=21.2'
 
-          cat > requirements.txt << 'REQEOF'
-          flask>=3.0
-          requests>=2.31
-          gunicorn>=21.2
-          REQEOF
-
-          pip3 install -r requirements.txt
-
-          # Clone the app from GitHub
-          git clone https://github.com/am34-lab/waf-tester.git /opt/waf-tester/repo
-          cp /opt/waf-tester/repo/app.py /opt/waf-tester/app.py
-          cp -r /opt/waf-tester/repo/templates /opt/waf-tester/templates
-
-          # Create systemd service
+          # The tester has no authentication: listen on localhost only.
+          # Threaded workers, because a sync worker is killed at the timeout
+          # while it is still streaming a long test.
           cat > /etc/systemd/system/waf-tester.service << 'SVCEOF'
           [Unit]
           Description=WAF Tester Flask App
@@ -210,9 +189,9 @@ Resources:
 
           [Service]
           Type=simple
-          User=root
+          User=ec2-user
           WorkingDirectory=/opt/waf-tester
-          ExecStart=/usr/local/bin/gunicorn --bind 0.0.0.0:5000 --workers 2 --timeout 120 app:app
+          ExecStart=/opt/waf-tester/venv/bin/gunicorn --bind 127.0.0.1:5000 --worker-class gthread --threads 8 app:app
           Restart=always
           RestartSec=5
 
@@ -221,14 +200,14 @@ Resources:
           SVCEOF
 
           systemctl daemon-reload
-          systemctl enable waf-tester
-          systemctl start waf-tester
+          systemctl enable --now waf-tester
 
   # ============================================================
   # Application Load Balancer
   # ============================================================
   ALB:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicRoute
     Properties:
       Name: waf-test-alb
       Scheme: internet-facing
@@ -242,22 +221,8 @@ Resources:
         - Key: Name
           Value: waf-test-alb
 
-  TargetGroup:
-    Type: AWS::ElasticLoadBalancingV2::TargetGroup
-    Properties:
-      Name: waf-test-tg
-      Port: 5000
-      Protocol: HTTP
-      VpcId: !Ref VPC
-      TargetType: instance
-      HealthCheckPath: /
-      HealthCheckIntervalSeconds: 30
-      HealthyThresholdCount: 2
-      UnhealthyThresholdCount: 5
-      Targets:
-        - Id: !Ref EC2Instance
-          Port: 5000
-
+  # WAF evaluates requests before the listener, so no backend is needed:
+  # anything WAF allows gets a plain 200
   ALBListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -265,8 +230,11 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref TargetGroup
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '200'
+            ContentType: text/plain
+            MessageBody: ok
 
   # ============================================================
   # AWS WAF v2
@@ -353,6 +321,57 @@ Resources:
             CloudWatchMetricsEnabled: true
             MetricName: LinuxRuleSet
 
+        - !If
+          - UseWordPressRules
+          - Name: AWS-AWSManagedRulesPHPRuleSet
+            Priority: 6
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesPHPRuleSet
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: PHPRuleSet
+          - !Ref AWS::NoValue
+
+        - !If
+          - UseWordPressRules
+          - Name: AWS-AWSManagedRulesWordPressRuleSet
+            Priority: 7
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesWordPressRuleSet
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: WordPressRuleSet
+          - !Ref AWS::NoValue
+
+        - !If
+          - UseBotControl
+          - Name: AWS-AWSManagedRulesBotControlRuleSet
+            Priority: 8
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesBotControlRuleSet
+                ManagedRuleGroupConfigs:
+                  - AWSManagedRulesBotControlRuleSet:
+                      InspectionLevel: COMMON
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: BotControlRuleSet
+          - !Ref AWS::NoValue
+
         # Rate-based rule
         - Name: RateBasedRule
           Priority: 10
@@ -367,127 +386,11 @@ Resources:
             CloudWatchMetricsEnabled: true
             MetricName: RateBasedRule
 
-  # Conditionally add Bot Control
-  WAFWebACLBotControl:
-    Type: AWS::WAFv2::WebACL
-    Condition: UseBotControl
-    Properties:
-      Name: waf-test-acl-with-bot
-      Scope: REGIONAL
-      DefaultAction:
-        Allow: {}
-      VisibilityConfig:
-        SampledRequestsEnabled: true
-        CloudWatchMetricsEnabled: true
-        MetricName: waf-test-acl-bot
-      Rules:
-        - Name: AWS-AWSManagedRulesCommonRuleSet
-          Priority: 1
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesCommonRuleSet
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: CommonRuleSetBot
-
-        - Name: AWS-AWSManagedRulesSQLiRuleSet
-          Priority: 2
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesSQLiRuleSet
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: SQLiRuleSetBot
-
-        - Name: AWS-AWSManagedRulesKnownBadInputsRuleSet
-          Priority: 3
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesKnownBadInputsRuleSet
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: KnownBadInputsBot
-
-        - Name: AWS-AWSManagedRulesAmazonIpReputationList
-          Priority: 4
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesAmazonIpReputationList
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: IpReputationBot
-
-        - Name: AWS-AWSManagedRulesLinuxRuleSet
-          Priority: 5
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesLinuxRuleSet
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: LinuxRuleSetBot
-
-        - Name: AWS-AWSManagedRulesBotControlRuleSet
-          Priority: 6
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesBotControlRuleSet
-              ManagedRuleGroupConfigs:
-                - PayloadType: JSON
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: BotControlRuleSet
-
-        - Name: RateBasedRule
-          Priority: 10
-          Action:
-            Block: {}
-          Statement:
-            RateBasedStatement:
-              Limit: !Ref RateLimit
-              AggregateKeyType: IP
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: RateBasedRuleBot
-
-  # Associate WAF with ALB
   WAFAssociation:
     Type: AWS::WAFv2::WebACLAssociation
-    Condition: !Not [UseBotControl]
     Properties:
       ResourceArn: !Ref ALB
       WebACLArn: !GetAtt WAFWebACL.Arn
-
-  WAFAssociationBot:
-    Type: AWS::WAFv2::WebACLAssociation
-    Condition: UseBotControl
-    Properties:
-      ResourceArn: !Ref ALB
-      WebACLArn: !GetAtt WAFWebACLBotControl.Arn
 
   # ============================================================
   # WAF Logging (CloudWatch Logs)
@@ -497,6 +400,13 @@ Resources:
     Properties:
       LogGroupName: !Sub 'aws-waf-logs-${AWS::StackName}'
       RetentionInDays: 7
+
+  WAFLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WAFWebACL.Arn
+      LogDestinationConfigs:
+        - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WAFLogGroup}'
 
 Outputs:
   ALBDNS:
@@ -509,25 +419,16 @@ Outputs:
 
   WAFWebACLArn:
     Description: WAF WebACL ARN
-    Value: !If
-      - UseBotControl
-      - !GetAtt WAFWebACLBotControl.Arn
-      - !GetAtt WAFWebACL.Arn
+    Value: !GetAtt WAFWebACL.Arn
 
   EC2PublicIP:
     Description: EC2 instance public IP (for SSH access)
     Value: !GetAtt EC2Instance.PublicIp
 
-  TestCommand:
-    Description: Run this to test WAF (from tester app)
-    Value: !Sub 'Open http://${EC2Instance.PublicIp}:5000 and set target to http://${ALB.DNSName}'
+  TunnelCommand:
+    Description: Run this on your computer, then open http://localhost:5000 and set the target to ALBDNS
+    Value: !Sub 'ssh -i YOUR_KEY.pem -N -L 5000:localhost:5000 ec2-user@${EC2Instance.PublicIp}'
 
-  DeployCommand:
-    Description: CloudFormation deploy command
-    Value: !Sub >
-      aws cloudformation deploy
-      --template-file cloudformation.yaml
-      --stack-name waf-test
-      --parameter-overrides KeyPairName=YOUR_KEY
-      --capabilities CAPABILITY_IAM
-      --region ${AWS::Region}
+  WAFLogGroupName:
+    Description: CloudWatch Logs group with the WAF logs
+    Value: !Ref WAFLogGroup

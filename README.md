@@ -11,21 +11,45 @@ Python (Flask) ベースのWAF(Web Application Firewall)検知テストツール
 
 ### 必要なもの
 
+- Git
 - Python 3.9+
 
-### インストール
+### 1. コードを取得
 
 ```bash
+git clone https://github.com/am34-lab/waf-tester.git
+cd waf-tester
+```
+
+以降のコマンドは、この `waf-tester` フォルダーで実行します。
+
+### 2. インストール
+
+macOS / Linux:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 起動
+Windows (PowerShell):
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### 3. 起動
 
 ```bash
 python app.py
 ```
 
-ブラウザで `http://localhost:5000` を開きます。
+ブラウザで `http://localhost:5000` を開きます。終了するときは `Ctrl+C` を押します。
+
+次回からは、`waf-tester` フォルダーで仮想環境を有効にして (`source .venv/bin/activate`、Windows は `.venv\Scripts\Activate.ps1`)、`python app.py` を実行します。
 
 ツールには認証がないため、起動したコンピューターからのみ接続できます。別のコンピューターから使う場合は、公開せずに SSH トンネルを使用してください。
 
@@ -33,15 +57,32 @@ python app.py
 ssh -N -L 5000:localhost:5000 USER@HOST
 ```
 
+### 更新
+
+```bash
+git pull
+pip install -r requirements.txt
+```
+
 ## AWS WAF 検証環境 (CloudFormation)
 
 `cloudformation.yaml` で、AWS WAF を適用した ALB と、このツールを動かす EC2 を作成できます。ALB は WAF を通過したリクエストすべてに 200 を返します。
+
+必要なものは、設定済みの AWS CLI と、デプロイ先リージョンの EC2 キーペアです。ツールは EC2 が自動で取得するため、手元でのインストールと起動は不要です。
+
+テンプレートを使うので、先に「1. コードを取得」を済ませ、`waf-tester` フォルダーで実行します。
 
 ```bash
 aws cloudformation deploy \
   --template-file cloudformation.yaml \
   --stack-name waf-test \
   --parameter-overrides KeyPairName=YOUR_KEY AllowedSSHCidr=YOUR_IP/32
+```
+
+完了したら、接続に必要な情報を表示します。
+
+```bash
+aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outputs"
 ```
 
 ツールには認証がないため、外部には公開していません。出力の `TunnelCommand` で SSH トンネルを張り、`http://localhost:5000` を開いて `ALBDNS` をターゲットに指定します。WAF のログは CloudWatch Logs の `WAFLogGroupName` に出力されます。
@@ -64,7 +105,7 @@ aws cloudformation deploy \
 
 ### 2. 攻撃カテゴリを選択
 
-以下の12カテゴリから任意に選択できます:
+以下の13カテゴリから任意に選択できます:
 
 | カテゴリ | 内容 | ペイロード数 |
 |----------|------|-------------|
@@ -80,6 +121,7 @@ aws cloudformation deploy \
 | CRLF | CRLFインジェクション | 7 |
 | SSI | サーバーサイドインクルード | 4 |
 | Mail Injection | メールインジェクション | 4 |
+| File Upload | 拡張子や Content-Type を偽装したファイルのアップロード | 14 |
 
 **Legitimate** タブでは、攻撃に似た正常な入力 (`O'Brien`、SQLに触れた文章、HTMLやJSONなど) を送り、誤検知を測定します。既定で選択されており、攻撃より先に1回ずつ送信します。
 
@@ -97,11 +139,25 @@ aws cloudformation deploy \
 
 ペイロードを挿入する箇所を指定します:
 
+- **All** — 以下のすべてを順に試し、カテゴリとインジェクションポイントごとの Block Rate を表で比較
 - **Body Parameter** — `test=<payload>` としてリクエストボディに挿入 (HTTP Method が GET の場合は POST で送信)
+- **JSON Body** — `{"test": "<payload>"}` として送信。NoSQL Injection の `{"$ne": 1}` などは文字列ではなくオブジェクトとして送信し、Unicode は JSON のエスケープとして送信
+- **XML Body** — `<root><test><payload></test></root>` として送信
+- **File Upload** — `test.txt` の内容として multipart/form-data で送信
 - **URL Parameter** — `?test=<payload>` としてURLクエリに挿入
 - **Header** — `X-Test: <payload>` ヘッダーに挿入
 - **Cookie** — `Cookie: test=<payload>` に挿入
 - **URL Path** — URLパスの末尾に挿入
+
+次のカテゴリは、インジェクションポイントとエンコーディングの選択にかかわらず、実際の攻撃と同じ形式で1回ずつ送信します。
+
+- **XXE** — 本文全体を XML (`application/xml`) として送信
+- **File Upload / WP-ShellUpload** — multipart/form-data のファイルとして送信
+- **WP-XMLRPC / WP-LoginBrute / WordPress のパス系 / AWS-BotControl-UA** — それぞれ専用の形式で送信
+
+JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。All ではこの組み合わせ (ヘッダーを含む) を自動で除外します。
+
+All はリクエスト数が大幅に増えます (初期設定で約1,450件)。WAF のレート制限を超えると、検知ではない Blocked が混ざるため、Request Delay を 200ms 以上にすることをお勧めします。
 
 ### 5. テスト実行
 
@@ -142,7 +198,7 @@ False Positive は、正常リクエストのうち Blocked になった割合�
 
 ### 攻撃なしのリクエストとの比較
 
-リクエストの形式 (パラメータ、User-Agent、パス、XML-RPC、ログイン) ごとに、最初に無害なリクエストを送ります。
+リクエストの形式 (パラメータ、XML、ファイル、User-Agent、パス、XML-RPC、ログイン) ごとに、最初に無害なリクエストを送ります。
 
 - 無害なリクエストも Blocked になる場合、同じ HTTP ステータスの Blocked は WAF の検知とは言えないため Error にします
 - 攻撃の送信後に無害なリクエストが Blocked に変わった場合は、IP の遮断などで Block Rate が実際より高い可能性があるため警告します

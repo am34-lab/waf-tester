@@ -1,14 +1,15 @@
+import email
 import json
+import re
 import socketserver
 import threading
 import unittest
+import xml.etree.ElementTree as ElementTree
 from urllib.parse import unquote, unquote_plus
 
 import app as waf
 
-SPECIAL = {"AWS-BotControl-UA", "WP-XMLRPC", "WP-LoginBrute",
-           "WP-Enumeration", "WP-PathTraversal", "WP-PluginExploit"}
-PAYLOADS = [p for cat, ps in waf.ALL_PAYLOADS.items() if cat not in SPECIAL for p in ps]
+PAYLOADS = [p for cat, ps in waf.ALL_PAYLOADS.items() if cat not in waf.REQUEST_SHAPES for p in ps]
 
 
 class EchoHandler(socketserver.StreamRequestHandler):
@@ -78,6 +79,61 @@ class WireTest(unittest.TestCase):
                     self.assertNotIn("?", target)
                     self.assertEqual(unquote(target).lstrip("/"), unquote(sent).lstrip("/"))
 
+    @staticmethod
+    def uploaded_file(request):
+        _, _, headers, body = request
+        message = email.message_from_string(
+            f"Content-Type: {headers['content-type']}\r\n\r\n{body}")
+        part, = message.get_payload()
+        return part
+
+    def test_structured_bodies_arrive_intact(self):
+        for encoding in ("plain", "url", "base64", "unicode"):
+            for cat, payloads in waf.ALL_PAYLOADS.items():
+                if cat in waf.REQUEST_SHAPES:
+                    continue
+                for payload in payloads:
+                    sent = waf.encode_payload(payload, encoding)
+                    seen = {}
+                    for point in ("json", "xml", "file"):
+                        url, headers, body, _ = waf.build_request(
+                            cat, payload, encoding, self.url, point, {})
+                        self.assertEqual(waf.send_request(url, "GET", headers, body, 5)["status"], "passed")
+                        seen[point] = self.server.seen[-1]
+                    with self.subTest(encoding=encoding, payload=payload[:60]):
+                        value = json.loads(seen["json"][3])["test"]
+                        if isinstance(value, dict):
+                            self.assertEqual((cat, value), ("NoSQL Injection", json.loads(payload)))
+                        else:
+                            self.assertEqual(value, payload if encoding == "unicode" else sent)
+                        self.assertEqual(ElementTree.fromstring(seen["xml"][3])[0].text, sent)
+                        self.assertEqual(self.uploaded_file(seen["file"]).get_payload(), sent)
+                        self.assertEqual(seen["json"][2]["content-type"], "application/json")
+                        self.assertEqual(seen["xml"][2]["content-type"], "application/xml")
+
+    def test_xxe_and_uploads_use_their_own_format_once(self):
+        encodings = ["plain", "url", "base64"]
+        rows = self.batch(categories=["XXE"], encodings=encodings)
+        payloads = waf.ALL_PAYLOADS["XXE"]
+        self.assertEqual(len(rows), len(payloads))
+        self.assertEqual([seen[3] for seen in self.server.seen[1:-1]], payloads)
+        self.assertEqual({seen[2]["content-type"] for seen in self.server.seen}, {"application/xml"})
+
+        self.server.seen.clear()
+        self.batch(categories=["File Upload"], encodings=encodings, injection_point="header")
+        files = [self.uploaded_file(seen) for seen in self.server.seen]
+        # Not get_filename(): newer Python versions drop the directory part
+        names = [re.search('filename="(.*)"', seen[3])[1] for seen in self.server.seen]
+        self.assertEqual(names, ["hello.txt", *waf.ALL_PAYLOADS["File Upload"], "hello.txt"])
+        self.assertEqual(files[1].get_content_type(), "image/png")
+
+        self.server.seen.clear()
+        self.batch(categories=["WP-ShellUpload"], encodings=encodings)
+        files = [self.uploaded_file(seen) for seen in self.server.seen]
+        self.assertEqual([f.get_payload() for f in files[1:-1]], waf.ALL_PAYLOADS["WP-ShellUpload"])
+        self.assertEqual({f.get_filename() for f in files[1:-1]}, {"shell.php"})
+        self.assertEqual(self.warnings, [])
+
     def test_traversal_is_not_normalized(self):
         for payload in ("..%2f..%2fetc", "%2e%2e/%2e%2e/etc", "a/../../etc", "..%252fetc"):
             target = self.send(payload, "url-path")[1]
@@ -106,6 +162,35 @@ class WireTest(unittest.TestCase):
         self.assertEqual([row["index"] for row in rows], list(range(1, 2201)))
         self.assertEqual(sum(row["status"] == "blocked" for row in rows), 201)  # +1 baseline
 
+    def test_all_injection_points(self):
+        self.server.reject = lambda target, body: body.startswith('{"test"') and "exec" in body
+        rows = self.batch(categories=["SSI", "XXE", "Legit-Names"],
+                          encodings=["plain", "url"], injection_point="all")
+        def count(cat, point):
+            return sum(row["category"] == cat and row["injection_point"] == point for row in rows)
+        for point in waf.INJECTION_POINTS:
+            encodings = 2 if point in waf.URL_ENCODED_POINTS else 1
+            self.assertEqual(count("SSI", point), 4 * encodings, point)
+            self.assertEqual(count("Legit-Names", point), 6, point)
+        self.assertEqual(count("XXE", ""), 6)
+        self.assertEqual({row["injection_point"] for row in rows if row["status"] == "blocked"}, {"json"})
+        self.assertEqual([row["index"] for row in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual(self.warnings, [])
+
+        rows = self.batch(categories=["SSI"], encodings=["url"], injection_point="all")
+        self.assertEqual({row["encoding"] for row in rows if row["injection_point"] == "json"}, {"plain"})
+
+    def test_all_injection_points_judges_each_point_separately(self):
+        self.server.reject = lambda target, body: body.startswith("<root>")
+        rows = self.batch(categories=["SSI"], injection_point="all")
+        self.assertEqual({row["injection_point"] for row in rows if row["status"] == "error"}, {"xml"})
+        self.assertEqual(len(self.warnings), 1)
+
+        self.server.reject = lambda target, body: False
+        self.server.limit = len(self.server.seen) + 20
+        self.batch(categories=["SSI"], injection_point="all")
+        self.assertIn("during the test", self.warnings[-1])
+
     def test_blocks_shared_with_harmless_requests_are_errors(self):
         self.server.reject = lambda target, body: target == "/wp-login.php"
         rows = self.batch(categories=["WP-LoginBrute", "SSI"])
@@ -127,7 +212,8 @@ class WireTest(unittest.TestCase):
         self.assertEqual(rows[:len(legit)], legit)
         self.assertEqual(len(legit), sum(map(len, waf.LEGIT_PAYLOADS.values())))
         self.assertEqual([row["payload"] for row in legit if row["status"] == "blocked"], ["O'Brien"])
-        for point in ("header", "cookie", "url-param", "url-path"):
+        self.server.reject = lambda target, body: False
+        for point in ("header", "cookie", "url-param", "url-path", "json", "xml", "file"):
             rows = self.batch(categories=list(waf.LEGIT_PAYLOADS), injection_point=point)
             self.assertEqual({row["status"] for row in rows}, {"passed"}, point)
         self.assertEqual(self.warnings, [])

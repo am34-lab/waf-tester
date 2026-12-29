@@ -27,6 +27,12 @@ python app.py
 
 ブラウザで `http://localhost:5000` を開きます。
 
+ツールには認証がないため、起動したコンピューターからのみ接続できます。別のコンピューターから使う場合は、公開せずに SSH トンネルを使用してください。
+
+```bash
+ssh -N -L 5000:localhost:5000 USER@HOST
+```
+
 ## AWS WAF 検証環境 (CloudFormation)
 
 `cloudformation.yaml` で、AWS WAF を適用した ALB と、このツールを動かす EC2 を作成できます。ALB は WAF を通過したリクエストすべてに 200 を返します。

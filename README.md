@@ -105,7 +105,7 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 
 ### 2. 攻撃カテゴリを選択
 
-以下の13カテゴリから任意に選択できます:
+以下の18カテゴリから任意に選択できます:
 
 | カテゴリ | 内容 | ペイロード数 |
 |----------|------|-------------|
@@ -122,6 +122,11 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 | SSI | サーバーサイドインクルード | 4 |
 | Mail Injection | メールインジェクション | 4 |
 | File Upload | 拡張子や Content-Type を偽装したファイルのアップロード | 14 |
+| Spring/OGNL | Spring / Struts の式・テンプレートインジェクション | 8 |
+| Shellshock | Bash 環境変数経由の RCE (主にヘッダー) | 5 |
+| GraphQL | introspection・バッチ・操作へのインジェクション | 7 |
+| Prototype Pollution | JSON の `__proto__` / constructor 汚染 | 5 |
+| HTTP Header | Host 偽装・XFF・URL 上書きなど悪意あるヘッダー値 | 9 |
 
 **Legitimate** タブでは、攻撃に似た正常な入力 (`O'Brien`、SQLに触れた文章、HTMLやJSONなど) を送り、誤検知を測定します。既定で選択されており、攻撃より先に1回ずつ送信します。
 
@@ -134,6 +139,9 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 - **Double URL** — 二重URLエンコード
 - **Base64** — Base64エンコード
 - **Unicode** — 全文字を `\uXXXX` 形式にエスケープ
+- **Mixed Case** — 英字の大小を交互にする (`SeLeCt`)。大小を区別するシグネチャの回避を試す
+- **Whitespace** — 空白をタブに置き換える。キーワード境界に頼るルールの回避を試す
+- **HTML Entity** — 各文字を `&#NN;` に変換する。XSS シグネチャの回避を試す
 
 ### 4. インジェクションポイントを選択
 
@@ -152,8 +160,11 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 次のカテゴリは、インジェクションポイントとエンコーディングの選択にかかわらず、実際の攻撃と同じ形式で1回ずつ送信します。
 
 - **XXE** — 本文全体を XML (`application/xml`) として送信
+- **GraphQL / Prototype Pollution** — 本文全体を JSON として送信
+- **HTTP Header** — 各ペイロードを指定のヘッダーに設定して送信
 - **File Upload / WP-ShellUpload** — multipart/form-data のファイルとして送信
-- **WP-XMLRPC / WP-LoginBrute / WordPress のパス系 / AWS-BotControl-UA** — それぞれ専用の形式で送信
+- **WP-XMLRPC / WP-LoginBrute / AWS-BotControl-UA** — それぞれ専用の形式で送信
+- **WordPress のパス系 (Enumeration / PathTraversal / PluginExploit)** — HTTP Method の選択にかかわらず GET で送信
 
 JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。All ではこの組み合わせ (ヘッダーを含む) を自動で除外します。
 

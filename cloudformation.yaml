@@ -321,10 +321,24 @@ Resources:
             CloudWatchMetricsEnabled: true
             MetricName: LinuxRuleSet
 
+        # AWSManagedRulesUnixRuleSet (POSIX/Unix LFI and command injection)
+        - Name: AWS-AWSManagedRulesUnixRuleSet
+          Priority: 6
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesUnixRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: UnixRuleSet
+
         - !If
           - UseWordPressRules
           - Name: AWS-AWSManagedRulesPHPRuleSet
-            Priority: 6
+            Priority: 7
             OverrideAction:
               None: {}
             Statement:
@@ -340,7 +354,7 @@ Resources:
         - !If
           - UseWordPressRules
           - Name: AWS-AWSManagedRulesWordPressRuleSet
-            Priority: 7
+            Priority: 8
             OverrideAction:
               None: {}
             Statement:
@@ -356,7 +370,7 @@ Resources:
         - !If
           - UseBotControl
           - Name: AWS-AWSManagedRulesBotControlRuleSet
-            Priority: 8
+            Priority: 9
             OverrideAction:
               None: {}
             Statement:

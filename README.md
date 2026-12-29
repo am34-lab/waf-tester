@@ -64,7 +64,7 @@ aws cloudformation deploy \
 
 ### 2. 攻撃カテゴリを選択
 
-以下の12カテゴリから任意に選択できます:
+以下の13カテゴリから任意に選択できます:
 
 | カテゴリ | 内容 | ペイロード数 |
 |----------|------|-------------|
@@ -80,6 +80,7 @@ aws cloudformation deploy \
 | CRLF | CRLFインジェクション | 7 |
 | SSI | サーバーサイドインクルード | 4 |
 | Mail Injection | メールインジェクション | 4 |
+| File Upload | 拡張子や Content-Type を偽装したファイルのアップロード | 14 |
 
 **Legitimate** タブでは、攻撃に似た正常な入力 (`O'Brien`、SQLに触れた文章、HTMLやJSONなど) を送り、誤検知を測定します。既定で選択されており、攻撃より先に1回ずつ送信します。
 
@@ -98,10 +99,21 @@ aws cloudformation deploy \
 ペイロードを挿入する箇所を指定します:
 
 - **Body Parameter** — `test=<payload>` としてリクエストボディに挿入 (HTTP Method が GET の場合は POST で送信)
+- **JSON Body** — `{"test": "<payload>"}` として送信。NoSQL Injection の `{"$ne": 1}` などは文字列ではなくオブジェクトとして送信し、Unicode は JSON のエスケープとして送信
+- **XML Body** — `<root><test><payload></test></root>` として送信
+- **File Upload** — `test.txt` の内容として multipart/form-data で送信
 - **URL Parameter** — `?test=<payload>` としてURLクエリに挿入
 - **Header** — `X-Test: <payload>` ヘッダーに挿入
 - **Cookie** — `Cookie: test=<payload>` に挿入
 - **URL Path** — URLパスの末尾に挿入
+
+次のカテゴリは、インジェクションポイントとエンコーディングの選択にかかわらず、実際の攻撃と同じ形式で1回ずつ送信します。
+
+- **XXE** — 本文全体を XML (`application/xml`) として送信
+- **File Upload / WP-ShellUpload** — multipart/form-data のファイルとして送信
+- **WP-XMLRPC / WP-LoginBrute / WordPress のパス系 / AWS-BotControl-UA** — それぞれ専用の形式で送信
+
+JSON / XML / ファイルの中身は通常 URL デコードされないため、これらと URL Encode を組み合わせると、無害な文字列を見逃しとして数えることがあります。
 
 ### 5. テスト実行
 
@@ -142,7 +154,7 @@ False Positive は、正常リクエストのうち Blocked になった割合�
 
 ### 攻撃なしのリクエストとの比較
 
-リクエストの形式 (パラメータ、User-Agent、パス、XML-RPC、ログイン) ごとに、最初に無害なリクエストを送ります。
+リクエストの形式 (パラメータ、XML、ファイル、User-Agent、パス、XML-RPC、ログイン) ごとに、最初に無害なリクエストを送ります。
 
 - 無害なリクエストも Blocked になる場合、同じ HTTP ステータスの Blocked は WAF の検知とは言えないため Error にします
 - 攻撃の送信後に無害なリクエストが Blocked に変わった場合は、IP の遮断などで Block Rate が実際より高い可能性があるため警告します

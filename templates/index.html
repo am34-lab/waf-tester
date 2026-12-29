@@ -573,12 +573,16 @@
       <h2>Injection Point</h2>
       <div class="form-group">
         <select id="injectionPoint">
-          <option value="body-param">Body Parameter (GET is sent as POST)</option>
+          <option value="body-param">Body Parameter (form)</option>
+          <option value="json">JSON Body</option>
+          <option value="xml">XML Body</option>
+          <option value="file">File Upload (multipart)</option>
           <option value="url-param">URL Parameter</option>
           <option value="header">Header (X-Test)</option>
           <option value="cookie">Cookie</option>
           <option value="url-path">URL Path</option>
         </select>
+        <small style="color:var(--text-muted)">JSON, XML and files are not URL-decoded, so URL Encode is switched off for them. XXE, File Upload and ShellUpload always use their own format. GET is sent as POST when there is a body.</small>
       </div>
 
       <button class="btn btn-primary" id="btnStart" onclick="startTest()">Start Test</button>
@@ -693,6 +697,9 @@ const ENCODING_NAMES = {
   path: 'Path',
   xml: 'XML',
   form: 'Form',
+  'xml-body': 'XML',
+  upload: 'File',
+  object: 'Object',
   none: '-'
 };
 
@@ -858,6 +865,13 @@ async function testConnection() {
   btn.disabled = false;
   btn.textContent = 'Connection Test';
 }
+
+document.getElementById('injectionPoint').addEventListener('change', e => {
+  if (['json', 'xml', 'file'].includes(e.target.value)) {
+    document.querySelector('.enc-opt[value="url"]').checked = false;
+    document.querySelector('.enc-opt[value="plain"]').checked = true;
+  }
+});
 
 let running = false;
 let abortController = null;

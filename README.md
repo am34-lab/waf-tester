@@ -117,7 +117,7 @@ aws cloudformation describe-stacks --stack-name waf-test --query "Stacks[0].Outp
 | Target URL / IP | テスト対象のURL or IP | `http://192.168.1.100` |
 | Port | ポート番号 | `80`, `443`, `8080` |
 | Path | リクエストパス | `/`, `/api/v1/search` |
-| HTTP Method | HTTPメソッド | `GET`, `POST`, `PUT`, `PATCH` |
+| HTTP Method | HTTPメソッド (`All` で GET と POST の両方) | `GET`, `POST`, `PUT`, `PATCH`, `All` |
 | Request Delay | リクエスト間隔 (ms) | `200` |
 | Timeout | リクエストタイムアウト (秒) | `10` |
 | Custom Headers | カスタムヘッダー (1行1つ) | `Authorization: Bearer token` |

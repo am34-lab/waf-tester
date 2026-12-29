@@ -141,6 +141,31 @@ class WireTest(unittest.TestCase):
         self.batch(categories=["WP-PathTraversal"], method="GET")
         self.assertIn("/../../../wp-config.php", [seen[1] for seen in self.server.seen])
 
+    def test_method_all_sends_both_get_and_post(self):
+        # No-body points get both GET and POST; body points collapse to one POST
+        rows = self.batch(categories=["SSI"], method="all", injection_point="all")
+        by_point = {}
+        for r in rows:
+            by_point.setdefault(r["injection_point"], set()).add(r["method"])
+        self.assertEqual(by_point["url-param"], {"GET", "POST"})
+        self.assertEqual(by_point["url-path"], {"GET", "POST"})
+        self.assertEqual(by_point["header"], {"GET", "POST"})
+        self.assertEqual(by_point["cookie"], {"GET", "POST"})
+        self.assertEqual(by_point["body-param"], {"POST"})
+        self.assertEqual(by_point["json"], {"POST"})
+        self.assertEqual(by_point["file"], {"POST"})
+        # No request was actually sent as GET with a body
+        for seen in self.server.seen:
+            if seen[0] == "GET":
+                self.assertEqual(seen[3], "")
+
+    def test_method_all_keeps_path_shapes_on_get(self):
+        rows = self.batch(categories=["WP-PathTraversal", "XXE"], method="all")
+        methods = {r["category"]: {x["method"] for x in rows if x["category"] == r["category"]}
+                   for r in rows}
+        self.assertEqual(methods["WP-PathTraversal"], {"GET"})
+        self.assertEqual(methods["XXE"], {"POST"})  # XML body coerces to POST
+
     def test_wordpress_path_tests_are_always_get(self):
         for method in ("GET", "POST", "PUT"):
             self.server.seen.clear()

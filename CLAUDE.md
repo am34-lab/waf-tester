@@ -4,68 +4,79 @@ This file provides guidance for AI assistants (e.g., Claude Code) working in thi
 
 ## Repository Overview
 
-This is a newly initialized repository (`andm1/first_temp`) with no source code yet. This CLAUDE.md was generated to establish foundational conventions before active development begins.
+A WAF (Web Application Firewall) detection testing tool. It sends OWASP-style
+attack payloads (based on gotestwaf test cases) to a target from a Python
+server and reports which requests the WAF blocks, passes, or errors on, plus a
+false-positive rate measured with harmless look-alike requests.
 
-## Repository State
+> **For authorized security testing only.** The tool has no authentication and
+> relays arbitrary requests to any target, so it listens on `127.0.0.1` only.
+> Do not expose it on an untrusted network; reach a remote instance over an SSH
+> tunnel.
 
-- **Status**: Empty — no source files, dependencies, or build configuration exist yet.
-- **Remote**: `http://local_proxy@127.0.0.1:33713/git/andm1/first_temp`
-- **Active development branch**: `claude/claude-md-mmm4nojkq56cs11o-U66gQ`
+## Project Layout
+
+- `app.py` — Flask backend: payload catalog, request building, response
+  classification, and the NDJSON streaming batch endpoint.
+- `templates/index.html` — single-page UI (served by Flask).
+- `test_app.py` — unittest suite; uses a local echo server to assert payloads
+  arrive intact and are classified correctly.
+- `cloudformation.yaml` — optional AWS test environment (ALB + AWS WAF + EC2).
+- `iam/` — example IAM policies for deploying the CloudFormation stack.
+- `requirements.txt` — Python dependencies.
+
+## Development
+
+### Install and run
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python app.py               # http://localhost:5000
+```
+
+### Test
+
+```bash
+python -m unittest test_app
+```
+
+Targets Python 3.9+. There is no separate build or lint step.
 
 ## Git Workflow
 
 ### Branching
 
-- Feature and AI-driven work must happen on branches prefixed with `claude/`.
-- Never push directly to `main` or `master` without explicit permission.
-- Branch names must match the session identifier at the end (e.g., `claude/<task>-<session-id>`).
+- Feature and AI-driven work happens on branches prefixed with `claude/`.
+- Never push directly to `master` without explicit permission.
 
 ### Commits
 
-- Write clear, imperative commit messages (e.g., `Add user authentication module`).
+- Write clear, imperative commit messages (e.g., `Add rate-limit test`).
 - Keep commits focused and atomic — one logical change per commit.
 - Do not amend published commits; create new ones instead.
 
 ### Push
 
-Always push with tracking:
+Always push with tracking, retrying network failures with backoff:
 
 ```bash
 git push -u origin <branch-name>
 ```
 
-Retry on network failure with exponential backoff (2s, 4s, 8s, 16s — up to 4 retries).
-
-## Development Conventions (to be updated as the project grows)
-
-Since no source code exists yet, the following are default best-practice conventions. Update this file as the project takes shape.
-
-### Code Style
+## Code Style
 
 - Prefer clear, readable code over clever one-liners.
-- Avoid over-engineering: do not add abstractions, helpers, or utilities unless they are needed by at least two callers.
+- Avoid over-engineering: do not add abstractions unless needed by at least two
+  callers.
 - Do not add docstrings, comments, or type annotations to code you didn't change.
+- When adding attack payloads, keep them in the payload dictionaries in `app.py`
+  and add a matching rule-group label; cover new request shapes with a test.
 
-### Security
+## Security
 
 - Never commit secrets, credentials, `.env` files, or API keys.
-- Validate all input at system boundaries (user input, external APIs); trust internal code.
-- Avoid introducing OWASP Top 10 vulnerabilities (SQL injection, XSS, command injection, etc.).
-
-### File Management
-
-- Prefer editing existing files over creating new ones.
-- Do not create documentation or README files unless explicitly requested.
-- Delete unused code rather than commenting it out or leaving backwards-compatibility stubs.
-
-## Updating This File
-
-When the project gains structure — a language, framework, build system, or test suite — update the relevant sections below:
-
-- **Project type**: (e.g., Python service, Node.js API, Go CLI tool)
-- **How to install dependencies**: (e.g., `npm install`, `pip install -e .`)
-- **How to run tests**: (e.g., `npm test`, `pytest`, `go test ./...`)
-- **How to build**: (e.g., `npm run build`, `make`)
-- **Linting / formatting**: (e.g., `eslint`, `black`, `gofmt`)
-- **Environment variables**: List required env vars and where to find them.
-- **Key source directories**: Describe what lives in `src/`, `lib/`, `cmd/`, etc.
+- Keep the server bound to `127.0.0.1` and debug mode off.
+- The example IAM policies use `<ACCOUNT_ID>` placeholders; do not commit real
+  account IDs.
